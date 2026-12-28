@@ -101,13 +101,14 @@ class TokenTest(MigratedDatabaseTest):
             return admin.execute(query).fetchall()
 
     def start(self, mode: str, shop: UUID, key: Secret | None = None) -> subprocess.Popen:
+        """A process that asks for a token."""
+        where = (str(self.fake.port), self.fake.authority, str(self.acme), str(shop))
+        return self.start_script("token_process.py", mode, *where, key=key)
+
+    def start_script(self, script: str, *arguments: str, key: Secret | None = None) -> subprocess.Popen:
         """A real process. It waits for a line on its input."""
         process = subprocess.Popen(
-            [
-                sys.executable,
-                str(Path(__file__).parent / "token_process.py"),
-                *(mode, str(self.fake.port), self.fake.authority, str(self.acme), str(shop)),
-            ],
+            [sys.executable, str(Path(__file__).parent / script), *arguments],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

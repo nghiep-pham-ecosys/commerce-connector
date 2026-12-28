@@ -4,7 +4,9 @@ Status: **partly built**. The eight tables of [#2]
 ([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential`
 ([migration](../src/commerce_connector/migrations/0003_shop_credential.sql), kinds for tokens in
 [0005](../src/commerce_connector/migrations/0005_shop_tokens.sql)) exist. The worker ([#4]) and the token provider
-([#5]) write them. The other tables and all mappers are planned. Platform links were checked on 2026-12-28.
+([#5]) write them. The three tables of the cost budget
+([migration](../src/commerce_connector/migrations/0006_rate_budget.sql)) belong to the Shopify client ([#6]). The other
+tables and all mappers are planned. Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -23,6 +25,8 @@ erDiagram
     VARIANT |o..o{ ORDER_LINE : "matched by source variant id"
     SHOP ||--o{ SYNC_CURSOR : tracks
     SHOP ||--o| RATE_BUDGET : limits
+    RATE_BUDGET ||--o{ RATE_RESERVATION : "holds back"
+    SHOP ||--o{ QUERY_COST : charges
     SHOP ||--o{ RECONCILIATION_RUN : checks
     RECONCILIATION_RUN ||--o{ RECONCILIATION_FINDING : reports
 
@@ -152,12 +156,29 @@ erDiagram
         timestamptz completed_at
     }
     RATE_BUDGET {
-        uuid shop_id PK
+        uuid id PK
         uuid tenant_id FK
-        numeric available
-        numeric maximum
-        numeric restore_per_second
+        uuid shop_id FK "one row per shop"
+        numeric available "without the open reservations"
+        numeric maximum "from the last answer"
+        numeric restore_per_second "from the last answer"
         timestamptz measured_at
+        numeric spent "all points ever counted as used"
+    }
+    RATE_RESERVATION {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        numeric cost
+        numeric spent_before "spent, when it was made"
+        timestamptz expires_at "then it counts as used"
+    }
+    QUERY_COST {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text query_key "name and hash of the query"
+        numeric requested "as the platform reported it"
     }
     RECONCILIATION_RUN {
         uuid id PK
@@ -186,7 +207,7 @@ erDiagram
 |---|---|
 | tenant, shop, raw_event, product, variant, shop_order, order_line, inventory_level | [#2] |
 | shop_credential | [#3] for webhook secrets, [#5] for tokens and keys |
-| rate_budget | [#6] |
+| rate_budget, rate_reservation, query_cost | [#6]; how they work: [ADR 0003](adr/0003-shopify-cost-budget.md) |
 | sync_cursor, reconciliation_run, reconciliation_finding | [#8] |
 
 The table for orders is called `shop_order`, because `order` is a reserved word in SQL.

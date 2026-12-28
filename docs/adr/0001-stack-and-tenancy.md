@@ -6,7 +6,8 @@
   the encryption of section 5, without the rotation job. Issue
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4) built the worker and
   one more router function. Issue [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5) built the
-  token provider of section 4, the rotation job and the command that connects a shop. Everything else is planned.
+  token provider of section 4, the rotation job and the command that connects a shop. Issue
+  [#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6) built the Shopify client. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform and tool page linked here

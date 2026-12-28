@@ -3,8 +3,9 @@
 - **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
   and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4),
-  [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), which has only a fake reader until
-  [#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6). Everything else is planned.
+  [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), and the Shopify client of section 5
+  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The worker has only a fake reader until the mappers of
+  [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) exist. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -326,14 +327,23 @@ are starting values.
   [legacy since October 2024](https://shopify.dev/docs/api/admin-rest). A version is supported for at least 12 months;
   `2026-10` is accessible [until 2027-10-16](https://shopify.dev/docs/api/usage/versioning). After that, Shopify
   silently answers with another version. The client compares the `X-Shopify-API-Version` header of every answer and
-  raises an alert if it differs.
+  raises an alert if it differs or is missing. An alert is one log line with the level ERROR that starts with `ALERT`,
+  once per shop and version in each process. The answer is still used: a field that no longer exists is an error of its
+  own.
 - **Shopify cost budget.** The limit is a [bucket of points per app and store](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits).
-  One row per shop in Postgres holds the estimate, so all processes share it. The client reserves the expected cost
-  before a call and corrects it from `extensions.cost` after it. Plan sizes are read from the answer, not written into
-  the code.
+  Postgres holds the count, so all processes share it. The client reserves the cost before a call and corrects it from
+  `extensions.cost` after it. Plan sizes are read from the answer. Details: [ADR 0003](0003-shopify-cost-budget.md).
 - **A throttle is not a 429.** GraphQL answers
   [HTTP 200 with the code `THROTTLED`](https://shopify.dev/docs/api/usage/response-codes). The client checks `errors`
   in every answer before it uses the data.
+- **Refused access.** An HTTP 401 and the code `ACCESS_DENIED` inside an HTTP 200 go the same way: one new token, which
+  could have the missing scope, and after a second refusal the shop becomes `authorize_again`. A shop that Shopify
+  itself closed (402, 403, 423, `SHOP_INACTIVE`) counts as temporary, because a new authorization would not open it.
+- **Pages.** At most 250 objects per page and [25,000 per list](https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits).
+  Shopify does not document what the answer looks like at that limit. So a list that reaches 25,000 objects is never
+  taken as whole, even if the answer says that nothing follows: the caller must split it by time.
+  A page that repeats its cursor or brings nothing new ends the read with an error. If the resource changes between two
+  pages of its children, the read fails and is tried again: a list made of two states could hide a child.
 - **WooCommerce.** No API rate limit is documented on the [REST API page](https://developer.woocommerce.com/docs/apis/rest-api/), and a host may set one. The client uses its own
   low limit per shop and obeys 429 and `Retry-After`.
 - **Ask for less.** Shopify queries name no personal field. WooCommerce calls use

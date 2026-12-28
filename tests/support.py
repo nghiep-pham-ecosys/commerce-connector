@@ -30,6 +30,9 @@ TENANT_TABLES = (
     "shop_order",
     "order_line",
     "inventory_level",
+    "rate_budget",
+    "rate_reservation",
+    "query_cost",
 )
 
 
@@ -181,6 +184,33 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             (tenant_id, shop_id),
         )[0][0]
 
+    def add_budget(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into rate_budget (tenant_id, shop_id, available, maximum, restore_per_second)
+            values (%s, %s, 1000, 2000, 100) returning id
+            """,
+            (tenant_id, shop_id),
+        )[0][0]
+
+    def add_reservation(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into rate_reservation (tenant_id, shop_id, cost, spent_before, expires_at)
+            values (%s, %s, 10, 0, now() + interval '1 minute') returning id
+            """,
+            (tenant_id, shop_id),
+        )[0][0]
+
+    def add_query_cost(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            "insert into query_cost (tenant_id, shop_id, query_key, requested) values (%s, %s, 'Q', 10) returning id",
+            (tenant_id, shop_id),
+        )[0][0]
+
     def add_everything(self, name: str) -> dict[str, UUID]:
         """One tenant with one row in every table. Returns the ids by table name."""
         tenant = self.add_tenant(name)
@@ -197,6 +227,9 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             "shop_order": order,
             "order_line": self.add_line(tenant, order),
             "inventory_level": self.add_level(tenant, shop),
+            "rate_budget": self.add_budget(tenant, shop),
+            "rate_reservation": self.add_reservation(tenant, shop),
+            "query_cost": self.add_query_cost(tenant, shop),
         }
 
 

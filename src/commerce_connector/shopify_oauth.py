@@ -157,7 +157,7 @@ def _request(
             raise TemporaryError("the answer to the token request cannot be used")
         return token
     if answer.status == 429:
-        raise ThrottledError(_wait_seconds(answer))
+        raise ThrottledError(wait_seconds(answer))
     if answer.status >= 500:
         raise TemporaryError(f"the token request got status {answer.status}")
     # Only these answers are about the shop. Any other refusal is a fault of the app or of this code, and it
@@ -167,7 +167,8 @@ def _request(
     raise SetupError(f"Shopify refused the token request with status {answer.status}")
 
 
-def _wait_seconds(answer: Answer) -> int:
+def wait_seconds(answer: Answer) -> int:
+    """How long a 429 asks us to wait."""
     wait = answer.headers.get("Retry-After", "")
     return int(wait) if re.fullmatch(r"[0-9]{1,6}", wait) else DEFAULT_THROTTLE_SECONDS
 

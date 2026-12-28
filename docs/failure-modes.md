@@ -1,19 +1,14 @@
 # Failure modes
 
 What can go wrong and how the design answers. The reasons are in
-[ADR 0001](adr/0001-stack-and-tenancy.md) and [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md),
-with links to the official pages (checked on 2026-12-28).
+[ADR 0001](adr/0001-stack-and-tenancy.md), [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md) and
+[ADR 0003](adr/0003-shopify-cost-budget.md), with links to the official pages (checked on 2026-12-28).
 
 **Status.** "Tested" links to the test that proves the handling. "Planned" means that the handling is not complete and
 not proven. Each issue updates its own rows, and [#9] checks that none is left.
 
-The claim function already covers the database part of F20 ([tests](../tests/test_router_functions.py)). The row stays
-"planned" until the budgets exist. The worker rows are tested with a fake reader, not with a platform.
-
-The worker already covers its part of F23: an access error stops the shop and never marks a row as gone
-([tests](../tests/test_worker.py), `FailureTest`, `GoneTest`). The row stays "planned" until the clients exist.
-
-The token rows are tested with a fake Shopify over TLS on this machine, not with a real shop.
+The worker rows are tested with a fake reader. The rows of the tokens and of the Shopify client are tested with a fake
+Shopify over TLS on this machine. Nothing was tested with a real shop.
 
 The intake already covers its part of F26: personal data in a body reaches no table and no log
 ([tests](../tests/test_intake.py)). The row stays "planned" until the mappers exist.
@@ -72,7 +67,7 @@ The intake already covers its part of F26: personal data in a body reaches no ta
 | F17 | The process stops between two steps | Half of a change is stored | One transaction for the change and the event; the lease ends and the event is claimed again | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`, `LeaseTest`) |
 | F18 | A slow worker loses its lease | Two workers apply one event | Every status change needs the current claim token; otherwise the model changes are rolled back too | [#4] | [tested](../tests/test_worker.py) (`LeaseTest`) |
 | F19 | One event always fails | It blocks the queue or is retried for ever | 20 tries over about 6 h (11.4 h at most), so an outage of about 3 h needs no person; then the dead-letter list; replay by hand | [#4] | [tested](../tests/test_worker.py) (`FailureTest`, `ReplayTest`) |
-| F20 | One shop sends very many events | Other shops wait | The shop served longest ago comes first; budgets are per shop | [#6] | planned |
+| F20 | One shop sends very many events | Other shops wait | The shop served longest ago comes first; budgets are per shop, and a read without points gives up at once | [#6] | [tested](../tests/test_shopify_client.py) (`TwoShopsTest`), [tested](../tests/test_router_functions.py) (claim) |
 | F37 | An event kills the worker process | It is claimed again for ever | `attempts` goes up at claim time; the claim step moves it to the dead-letter list, and the next claim logs the count | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
 | F38 | A shop is paused while events wait | They use up their tries and go to the dead-letter list | The claim skips shops that are not active; a pause during a read gives the try back | [#4] | [tested](../tests/test_worker.py) (`FailureTest`) |
 | F39 | An order line, variant or stock location is removed | The old child row stays live | Parent and children are written as one set; an incomplete list removes nothing | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
@@ -109,13 +104,34 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
 |---|---|---|---|---|---|
-| F21 | Shopify throttles inside an HTTP 200 | An empty answer looks like a success | `errors` is checked first; retry after the time the budget needs | [#6] | planned |
-| F22 | The platform retires the pinned version | Fields change silently | The version header of each answer is compared; a difference raises an alert | [#6] | planned |
-| F23 | Access to orders is missing | Empty data looks like "all orders are gone" | An access error is a connection fault and never marks a row as gone | [#6] | planned |
+| F21 | Shopify throttles inside an HTTP 200 | An empty answer looks like a success | `errors` is checked first; retry after the time the budget needs | [#6] | [tested](../tests/test_shopify_client.py) (`ThrottleTest`) |
+| F22 | The platform retires the pinned version | Fields change silently | The version header of each answer is compared; a difference raises an alert | [#6] | [tested](../tests/test_shopify_client.py) (`VersionTest`) |
+| F23 | Access to orders is missing | Empty data looks like "all orders are gone" | An access error is a connection fault and never marks a row as gone | [#6] | [tested](../tests/test_shopify_client.py) (`ErrorTest`) for Shopify |
 | F24 | A status is new or unknown | A wrong guess enters the reports | Stored as `unknown` with the source value, and reported | [#7] | planned |
 | F25 | Money passes through a float | Totals differ by a cent | `Decimal` and `numeric` only | [#7] | planned |
 | F26 | A payload holds personal fields | Personal data is stored | Field lists at intake and in the mappers; everything else is dropped | [#7] | planned |
 | F42 | A WooCommerce product event carries a variation id | A variation is stored as a product | The parent product is read and applied | [#7] | planned |
+| F61 | Several processes read one shop at once | Together they ask for more than the platform allows | One count in Postgres; the cost is reserved before a request and corrected after it | [#6] | [tested](../tests/test_budget.py) (`SettleTest`, `LockTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, with real processes) |
+| F62 | A process dies during a request | Its points are held back for ever, or used twice | The reservation ends by itself and counts as used until the next answer | [#6] | [tested](../tests/test_budget.py) (`SettleTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, SIGKILL) |
+| F63 | A list repeats a page or a cursor | The read never ends | Each page must bring something new; a list that reaches 25,000 objects is an error, never a whole list | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
+| F64 | A resource changes between two pages of its children | A child is missed and counts as removed | The parent is compared on each page; a difference ends the read, and it is tried again | [#6] | [tested](../tests/test_shopify_client.py) (`ReadTest`) |
+| F65 | A query costs more than one query may | It is retried for ever | It fails at once as `permanent`, and the log names the query | [#6] | [tested](../tests/test_shopify_client.py) (`ErrorTest`, `QueryTest`) |
+| F66 | A token gets old during a long read, after it was replaced once | The shop is stopped although it works | The refusal of an expired token is never final | [#6] | [tested](../tests/test_shopify_client.py) (`TokenRefusalTest`) |
+| F67 | One page of a list cannot be used | The next try goes on behind it, and its rows look gone | The place in the list moves only after the whole page was read | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
+
+### Issue #6, "Done when"
+
+All tests are in [`test_shopify_client.py`](../tests/test_shopify_client.py), if no other file is named.
+
+| Done when | Test |
+|---|---|
+| The fake server never sees more cost than the budget allows | `test_two_processes_per_shop_never_ask_for_more_than_the_budget` (real processes, two shops); [`test_budget.py`](../tests/test_budget.py): `test_no_order_of_events_counts_too_high`, `test_many_callers_together_get_no_more_than_there_is` |
+| A throttle answer is retried after the time that the budget needs | `test_throttle_is_retried_after_the_time_that_the_budget_needs`, `test_throttle_is_never_answered_at_once` |
+| One busy shop does not slow another one down | `test_busy_shop_does_not_slow_another_one_down`, `test_frozen_holder_of_one_budget_does_not_stop_the_other_shop` |
+| A different API version in the answer raises an alert | `test_other_version_raises_an_alert`, `test_missing_or_strange_version_raises_an_alert` |
+| An access error inside an HTTP 200 is a connection fault and never counts as no data | `test_access_error_is_a_connection_fault`, `test_access_error_is_raised_for_every_resource_and_for_lists`, `test_errors_win_over_data` |
+| A wait for the budget gives the try back | `test_wait_for_the_budget_gives_the_try_back` |
+| The budget is shared by all processes | `test_processes_share_one_budget`, `test_request_of_another_process_on_its_way_counts`, `test_process_that_is_killed_during_a_request` (real processes) |
 
 ## Reconciliation
 
@@ -143,7 +159,12 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 - **A process that still has the old key list during a key rotation** can write a row with the old key after the count.
   So every process must have the new list first.
 - **A key list in the wrong order.** The rotation cannot see it. It prints the ids; a person must compare them.
-- **A WooCommerce key is not tried** when the shop is connected. The first read shows if it works ([#6]).
+- **A WooCommerce key is not tried** when the shop is connected. The first read shows if it works. The client for
+  WooCommerce does not exist yet.
+- **A clock of the database that jumps forward by more than about a second** makes the cost budget too high for a moment.
+  Shopify then throttles, and the next answer corrects the count.
+- **A shop that Shopify closed** (unpaid, locked) looks like an outage. Its events use up their tries and go to the
+  dead-letter list. The log names the status.
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.
 - **`Expect: 100-continue` with an empty body** gets no final answer from the web server. The connection is closed
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.

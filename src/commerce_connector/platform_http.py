@@ -168,16 +168,22 @@ class PlatformHttp:
         *,
         headers: Mapping[str, str | Secret] | None = None,
         form: Mapping[str, str | Secret] | None = None,
+        json: Mapping[str, object] | None = None,
     ) -> Answer:
-        """`deadline` is on the clock of time.monotonic(). Raises NoAnswer, with the class of the failure."""
+        """`deadline` is on the clock of time.monotonic(). Raises NoAnswer, with the class of the failure.
+
+        The body is a `form` or `json`. Secrets belong into headers or the form, never into `json`.
+        """
         if not url.startswith("https://"):
             raise ValueError("a platform is asked over HTTPS only")
-        result = self._send(method, url, deadline, headers or {}, form)
+        result = self._send(method, url, deadline, headers or {}, form, json)
         if isinstance(result, str):
             raise NoAnswer(result)
         return result
 
-    def _send(self, method: str, url: str, deadline: float, headers: Mapping, form: Mapping | None) -> Answer | str:
+    def _send(
+        self, method: str, url: str, deadline: float, headers: Mapping, form: Mapping | None, json: Mapping | None
+    ) -> Answer | str:
         # Returns a failure instead of raising it: a traceback from here could show the plain values to a
         # tool that prints local variables.
         def plain(values: Mapping) -> dict[str, str]:
@@ -193,6 +199,7 @@ class PlatformHttp:
                     # Without compression a small answer cannot grow in memory.
                     headers={"Accept": "application/json", "Accept-Encoding": "identity"} | plain(headers),
                     data=None if form is None else plain(form),
+                    json=json,
                 ) as response,
             ):
                 body = bytearray()

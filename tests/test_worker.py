@@ -1414,7 +1414,7 @@ class ProcessTest(WorkerTest):
             timeout=30,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertIn("no client for a platform yet (issue #6)", result.stderr)
+        self.assertIn("no mapper for a platform yet (issue #7)", result.stderr)
         self.assertEqual(self.event(event, "status, attempts"), ("pending", 0))
 
 
