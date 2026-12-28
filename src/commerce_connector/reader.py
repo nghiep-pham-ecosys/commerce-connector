@@ -45,7 +45,7 @@ class OrderLine:
     sku: str | None
     title: str
     quantity: Decimal
-    unit_price: Decimal  # before discounts
+    unit_price: Decimal | None  # before discounts; None: the line has no units to divide its amount by
     currency: str
     quantity_current: Decimal | None = None  # units left after edits and returns; None: the platform does not say
 
@@ -194,7 +194,8 @@ class Reader(Protocol):
         WooCommerce sends product events with the id of a variation. The answer is then the parent product, with
         the id of the parent. In every other case the answer must have the id that was asked for.
 
-        An answer with any error is a ReadError, never None: None can mark a row as gone.
+        An answer with any error is a ReadError, never None: None can mark a row as gone. A refused permission or
+        an outage must not look like None.
         The call must end within `timeout_seconds` in total, retries and token requests included.
         The worker cannot interrupt it.
         """

@@ -135,7 +135,7 @@ erDiagram
         text title
         numeric quantity "units ordered"
         numeric quantity_current "units left; null if not sent"
-        numeric unit_price "before discounts"
+        numeric unit_price "before discounts; null without units"
         text currency
         timestamptz source_updated_at "copied from the order"
     }
@@ -294,8 +294,11 @@ the id belongs to a stored variant, the worker reads and applies the parent prod
 running shop.
 
 - The read by the id of a variation returns the parent product with the id of the parent. The event is applied to it.
-- After a delete, that read is empty. If the copy knows the variation, the worker reads its stored parent, and the
-  complete list of variations shows what is left. The event never marks the parent as gone.
+- After a delete, that read is empty. If the copy knows the variation, the worker reads its stored parent. The delete
+  event and the empty read prove that this variation is gone, also if the list of the parent is not complete.
+- If the read of the parent is empty too, the parent and all its variations are gone. The reason is in
+  [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md), section 3, "Deletes".
+- An id that is stored as a product is never treated as a variation, even if it was one before.
 - Such an event is compared with the time of its variation, because the time of the parent does not have to move.
 
 ## Mappers
@@ -309,7 +312,9 @@ so a field that nobody named cannot come out. What it cannot read is a `MappingE
   changed. Null is accepted only where the platform documents it or its source shows it, for example a variant that was
   deleted.
 - **Money** must be a text. A JSON number was a float at the platform, so it is refused. The decimals stay as they were
-  sent. The currency of a Shopify variant price is the currency of the shop; for WooCommerce products the client must
+  sent. WooCommerce can send the price of a product as somebody typed it, for example `.5` or `5.`
+  ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/wc-formatting-functions.php), `wc_format_decimal`).
+  Only that price may have these forms. The currency of a Shopify variant price is the currency of the shop; for WooCommerce products the client must
   give it, because a product does not name one. All amounts of one order must have one currency. It is the currency of
   the shop, not the one that the customer saw.
 - **Unit price** is the price before discounts, without the rule for taxes, which is out of scope. Shopify:
@@ -318,6 +323,10 @@ so a field that nobody named cannot come out. What it cannot read is a `MappingE
   [its source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version2/class-wc-rest-orders-v2-controller.php)
   (`get_order_item_data`) divides floats, after discounts. WooCommerce sends `subtotal` without tax. The Shopify price
   can include tax, so the two differ in a shop whose prices include it.
+- **A WooCommerce line without units** can still have an amount
+  ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/admin/wc-admin-functions.php), `wc_save_order_items`).
+  Its unit price is null, because there is nothing to divide by. The amount of the line is not stored, but it is part of
+  the total of the order. The other lines are not touched.
 - **Ids.** `gid://shopify/<Type>/<n>` becomes `<n>`, the number that webhooks use. Another type is an error.
 - **Times** need a zone. Only the `_gmt` fields of WooCommerce may come without one, and they are read as UTC.
 - **An order without lines** is a normal order. Shipping, fees and taxes are part of the total and are no lines.
@@ -339,9 +348,9 @@ so a field that nobody named cannot come out. What it cannot read is a `MappingE
 | `completed` | the same, and `FULFILLED` or `FULFILLMENT_NOT_REQUIRED` | `completed` |
 | `refunded` | `REFUNDED` | `refunded` |
 | `failed` | `VOIDED`, `EXPIRED` | `failed` |
-| `cancelled` | `cancelledAt` is set, whatever the payment says | `cancelled` |
+| `cancelled` | `cancelledAt` is set, whatever the payment and the delivery say, also if one is missing or not known | `cancelled` |
 | `draft`, `trashed` | none | the drafts; `trash` |
-| `unknown` | any other value in one of the two parts, or no payment status | any other value, for example from a plugin |
+| `unknown` | not cancelled, and any other value in one of the two parts, or no payment status | any other value, for example from a plugin |
 
 Products: `active`, `unlisted`, `private`, `archived`, `draft`, `trashed` and `unknown`. This is our reading of the
 short descriptions of both platforms (links in `statuses.py`). The worker logs a warning for each `unknown`.

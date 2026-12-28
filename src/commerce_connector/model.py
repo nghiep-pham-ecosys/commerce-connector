@@ -8,7 +8,7 @@ Call `store` inside `db.tenant_transaction`. Two rules decide, for every table:
     time, so the source time of a slow older read must not bring the row back.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
@@ -53,6 +53,7 @@ class Read:
     read_number: int  # from read_number_seq, taken and committed before the read started; decides the order
     fetched_at: datetime  # the clock at that moment, for people and for the visible window; it can step back
     variation_id: str | None = None  # the event named this variation; source_id is then its parent product
+    variation_gone: bool = False  # a delete event and an empty read prove that the variation does not exist
 
 
 def store(
@@ -63,6 +64,17 @@ def store(
     `others_reading` says if a read of the same resource with a lower number is still open. It must be asked
     in the same transaction BEFORE this call: a read that has finished by then has left a row that we find.
     """
+    outcome = _store_state(conn, read, state, others_reading, order_window_days)
+    if read.variation_gone and _mark_one_variant_gone(conn, read, read.variation_id, others_reading):
+        # The list of the parent did not do it: it is not complete, or the copy has a newer one. A variation that
+        # the list brought back has our own number now, so it stays.
+        return GONE if outcome == OLDER else outcome
+    return outcome
+
+
+def _store_state(
+    conn: psycopg.Connection, read: Read, state: State | None, others_reading: bool, order_window_days: int | None
+) -> str:
     if state is None:
         return _store_empty(conn, read, others_reading, order_window_days)
     expected = {Resource.ORDER: Order, Resource.PRODUCT: Product, Resource.STOCK: Stock}[read.resource]
@@ -281,6 +293,22 @@ def _mark_variants_gone(conn: psycopg.Connection, read: Read, product_id: UUID, 
     )
 
 
+def _mark_one_variant_gone(conn: psycopg.Connection, read: Read, source_id: str, others_reading: bool) -> bool:
+    """WooCommerce only: this id does not exist any more, whichever product the variant is stored under."""
+    where = "tenant_id = %s and shop_id = %s and source_id = %s and gone_at is null and read_number < %s"
+    key = (read.tenant_id, read.shop_id, source_id, read.read_number)
+    if not conn.execute(f"select 1 from variant where {where} for no key update", key).fetchone():
+        return False
+    if others_reading:
+        # The row of its product may not carry our number, so a slower read could bring the variant back.
+        raise OverlapError
+    conn.execute(
+        f"update variant set gone_at = %s, fetched_at = %s, read_number = %s where {where}",
+        (read.fetched_at, read.fetched_at, read.read_number, *key),
+    )
+    return True
+
+
 def _lock_stock(conn: psycopg.Connection, read: Read) -> None:
     # The levels of an item have no parent row, so the writers of one item take turns on this lock. Two
     # items with the same hash only wait for each other.
@@ -348,8 +376,9 @@ def _store_empty(conn: psycopg.Connection, read: Read, others_reading: bool, ord
         return NOT_VISIBLE
     if read.resource is Resource.STOCK:
         _lock_stock(conn, read)
-    # A delete event for stock names one location, so only that level is proven to be gone.
-    table, where, key = _row_of(read)
+    # A delete event for stock names one location, so only that level is proven to be gone. After the event of a
+    # variation it was the read of its product that was empty; `store` marks the variation itself.
+    table, where, key = _row_of(replace(read, variation_id=None))
     created = "source_created_at" if read.resource is Resource.ORDER else "null"
     row = conn.execute(
         f"""
@@ -376,4 +405,7 @@ def _store_empty(conn: psycopg.Connection, read: Read, others_reading: bool, ord
     )
     if read.resource is Resource.PRODUCT:
         _mark_variants_gone(conn, read, row_id, [])
+        if read.platform == "woocommerce":
+            # The id may have been a variation of another product before.
+            _mark_one_variant_gone(conn, read, read.source_id, others_reading)
     return GONE

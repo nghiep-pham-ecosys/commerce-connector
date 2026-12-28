@@ -14,7 +14,7 @@ https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/inclu
 from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact
 
 from commerce_connector import mapping, statuses
-from commerce_connector.mapping import NUMBER_ID, Fields, MappingError, Record
+from commerce_connector.mapping import NUMBER_ID, TYPED_PRICE, Fields, MappingError, Record
 from commerce_connector.reader import Order, OrderLine, Product, Resource, State, Stock, StockLevel, Variant
 
 # What the client must ask for at least. Of each refund it is `total`.
@@ -50,8 +50,6 @@ def order(record: Record) -> Order:
 
     def line(item: Fields) -> OrderLine:
         quantity, subtotal = item.quantity("quantity"), item.amount("subtotal")
-        if not quantity and subtotal:
-            raise item.wrong("quantity", "is zero, but the line has an amount")
         return OrderLine(
             source_id=_id(item, "id"),
             # 0 means "none". For a deleted product both are 0. For a deleted variation the id of its parent stays,
@@ -61,7 +59,9 @@ def order(record: Record) -> Order:
             title=item.text("name"),
             quantity=quantity,
             # Not the field `price`: that one is a float, and it is the price after discounts.
-            unit_price=DIVISION.divide(subtotal, quantity) if quantity else subtotal,
+            # The order form can leave a line with an amount and no units. It has no unit price:
+            # https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/admin/wc-admin-functions.php
+            unit_price=DIVISION.divide(subtotal, quantity) if quantity else None,
             currency=currency,
         )
 
@@ -100,7 +100,7 @@ def product(record: Record) -> Product:
             source_id=_id(item, "id"),
             source_item_id=source_id if item.value("manage_stock") == "parent" else _id(item, "id"),
             sku=item.label("sku"),
-            price=None if no_price else item.amount("price"),
+            price=None if no_price else item.amount("price", TYPED_PRICE),
             currency=currency,
             source_updated_at=(
                 changed if item.is_null("date_modified_gmt") else item.time("date_modified_gmt", gmt=True)

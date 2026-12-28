@@ -191,6 +191,19 @@ class MoneyTest(MapperTest):
         content = self.shopify_lines(discountedUnitPriceSet=shopify_data.money("1.00"))
         self.assertEqual(from_shopify(Resource.ORDER, content).lines[0].unit_price, Decimal("10.00"))
 
+    def test_price_of_a_product_as_somebody_typed_it(self) -> None:
+        def price(text: object) -> Decimal | None:
+            return from_woo(Resource.PRODUCT, woocommerce_product(price=text)).variants[0].price
+
+        for text, expected in ((".5", "0.5"), ("5.", "5"), ("9.90", "9.90"), ("0", "0")):
+            self.assertEqual(str(price(text)), expected)
+        for wrong in (".", "-", "5.5.5", "5,5", Decimal("5.5"), 5):
+            self.refuses(lambda wrong=wrong: price(wrong), "product.price is not an amount in a text")
+        # Only there. WooCommerce formats every amount of an order, and Shopify every amount.
+        for wrong in (".5", "5."):
+            act = lambda wrong=wrong: from_woo(Resource.ORDER, woocommerce_order(total=wrong))  # noqa: E731
+            self.refuses(act, "order.total is not an amount in a text")
+
     def test_refunds_are_added_exactly(self) -> None:
         content = woocommerce_order(refunds=[{"total": "-12345678901234567890.123456789"}, {"total": "-0.1"}])
         with decimal.localcontext(prec=3):
@@ -209,6 +222,13 @@ class MoneyTest(MapperTest):
         self.refuses(
             lambda: from_shopify(Resource.ORDER, mixed),
             "order.totalRefundedSet has another currency than the total of the order",
+        )
+        self.refuses(
+            lambda: from_shopify(
+                Resource.ORDER,
+                self.shopify_lines(originalUnitPriceSet={"shopMoney": {"amount": "1.0", "currencyCode": "EUR"}}),
+            ),
+            "order.lineItems[0].originalUnitPriceSet has another currency than the total of the order",
         )
         self.refuses(
             lambda: from_woo(Resource.ORDER, woocommerce_order(currency="usd")), "order.currency is not a currency code"
@@ -243,10 +263,27 @@ class StatusTest(MapperTest):
             (("VOIDED",), "failed"),
             (("EXPIRED",), "failed"),
             (("REFUNDED", "UNFULFILLED", when), "cancelled"),
+            ((None, "UNFULFILLED", when), "cancelled"),
+            (("LAY_AWAY", "TELEPORTED", when), "cancelled"),
+            # Nothing of these is delivered completely.
+            *(
+                (("PAID", delivery), "paid")
+                for delivery in (
+                    "IN_PROGRESS",
+                    "ON_HOLD",
+                    "OPEN",
+                    "PENDING_FULFILLMENT",
+                    "REQUEST_DECLINED",
+                    "RESTOCKED",
+                    "SCHEDULED",
+                    "UNFULFILLED",
+                )
+            ),
         ):
             with self.subTest(source=source):
                 self.assertEqual(self.shopify(*source)[0], expected)
         self.assertEqual(self.shopify("PAID", "FULFILLED", when)[1], "PAID/FULFILLED/CANCELLED")
+        self.assertEqual(self.shopify(None, "OPEN", when)[1], "null/OPEN/CANCELLED")
 
     def test_woocommerce_orders(self) -> None:
         for source, expected in (
@@ -310,11 +347,13 @@ class OrderTest(MapperTest):
 
     def test_line_without_units(self) -> None:
         line = from_woo(Resource.ORDER, self.woo_lines(quantity=0, subtotal="0.00")).lines[0]
-        self.assertEqual((line.quantity, line.unit_price), (0, 0))
-        self.refuses(
-            lambda: from_woo(Resource.ORDER, self.woo_lines(quantity=0)),
-            "order.line_items[0].quantity is zero, but the line has an amount",
-        )
+        self.assertEqual((line.quantity, line.unit_price), (0, None))
+        # One odd line does not cost us the order, and its price is not made up.
+        content = woocommerce_order()
+        content["line_items"][0] |= {"quantity": 0}
+        order = from_woo(Resource.ORDER, content)
+        self.assertEqual([line.unit_price for line in order.lines], [None, Decimal("20.00")])
+        self.assertEqual((order.total, order.lines[0].quantity), (Decimal("45.00"), 0))
 
     def test_missing_is_not_null(self) -> None:
         """Every field that a mapper uses: without it there is an error that names it."""
@@ -398,6 +437,27 @@ class ProductTest(MapperTest):
         self.assertEqual((variant.source_id, variant.source_item_id), ("50100001", "50100001"))
         self.assertEqual((variant.price, variant.sku), (Decimal("12.34"), "SKU-7788"))
 
+    def test_shopify_times_are_those_of_each_object(self) -> None:
+        content = shopify_data.product()
+        content["variants"][1]["updatedAt"] = shopify_data.when(7)
+        product = from_shopify(Resource.PRODUCT, content)
+        self.assertEqual(product.source_updated_at.minute, 0)
+        self.assertEqual([variant.source_updated_at.minute for variant in product.variants], [0, 7])
+        content = shopify_data.item()
+        content["inventoryLevels"][1]["updatedAt"] = shopify_data.when(7)
+        stock = from_shopify(Resource.STOCK, content)
+        self.assertEqual([level.source_updated_at.minute for level in stock.levels], [0, 7])
+
+    def test_part_of_the_children(self) -> None:
+        """A list that is not whole must never look whole: what is missing in it would count as removed."""
+        for complete in (False, True):
+            states = [
+                from_shopify(Resource.PRODUCT, shopify_data.product(), complete),
+                from_shopify(Resource.STOCK, shopify_data.item(), complete),
+                from_woo(Resource.PRODUCT, woocommerce_product(type="variable"), complete=complete),
+            ]
+            self.assertEqual([state.complete for state in states], [complete] * 3)
+
     def test_simple_product_is_its_own_variant(self) -> None:
         product = from_woo(Resource.PRODUCT, woocommerce_product())
         (variant,) = product.variants
@@ -420,6 +480,11 @@ class ProductTest(MapperTest):
         for kind in ("variable", "variable-subscription", "grouped"):
             self.assertEqual(from_woo(Resource.PRODUCT, woocommerce_product(type=kind)).variants, ())
         self.assertEqual(len(from_woo(Resource.PRODUCT, woocommerce_product(type="subscription")).variants), 1)
+
+    def test_kind_of_a_plugin_that_has_variations(self) -> None:
+        """The client asks every kind that it does not know for variations."""
+        product = from_woo(Resource.PRODUCT, woocommerce_product(type="box"), woocommerce_variation(611))
+        self.assertEqual([variant.source_id for variant in product.variants], ["611"])
 
     def test_variation_is_never_a_product(self) -> None:
         self.refuses(

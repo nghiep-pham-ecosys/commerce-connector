@@ -1446,12 +1446,168 @@ class VariationTest(WorkerTest):
         self.assertEqual(self.products(), [("501", True)])
         self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
 
-    def test_deleted_variation_never_removes_the_parent(self) -> None:
-        """Both reads are empty, but the event was not about the parent. Its own event will come."""
+    def test_product_deleted_without_the_trash(self) -> None:
+        """WooCommerce sends no event for the product itself, only for its variations."""
         self.run_event(product(), topic="product.updated", source_id="501")
         self.reader.set(PRODUCT, "501", None)
-        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "not_visible"))
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "gone"))
+        self.assertEqual((self.products(), self.variants()), ([("501", False)], [("V1", False), ("V2", False)]))
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V1"), ("done", "gone"))
+        # A product that is there again comes back.
+        self.run_event(product(minutes=1), topic="product.updated", source_id="501")
         self.assertEqual(self.products(), [("501", True)])
+
+    def test_failed_read_of_the_parent_proves_nothing(self) -> None:
+        for error, kind in ((TemporaryError(), "temporary"), (AccessError(), "access")):
+            with self.subTest(kind=kind):
+                self.run_event(product(), topic="product.updated", source_id="501")
+                self.reader.set(PRODUCT, "501", error)
+                self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("pending", None))
+                self.assertEqual((self.products(), self.variants()), ([("501", True)], [("V1", True), ("V2", True)]))
+                self.assertEqual(len(self.rows("select 1 from raw_event where error_class = %s", kind)), 1)
+
+    def test_update_of_a_variation_that_is_gone_by_then(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        update = {"topic": "product.updated", "source_id": "V2"}
+        # Without a delete event two empty reads prove nothing.
+        self.reader.set(PRODUCT, "501", None)
+        self.assertEqual(self.run_event(None, **update), ("done", "not_visible"))
+        self.assertEqual((self.products(), self.variants()), ([("501", True)], [("V1", True), ("V2", True)]))
+        self.reader.set(PRODUCT, "501", product(variants=("V1",)))
+        self.assertEqual(self.run_event(None, **update), ("done", "applied"))
+        self.assertEqual((self.products(), self.variants()), ([("501", True)], [("V1", True), ("V2", False)]))
+
+    def test_partial_list_of_the_parent(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        partial = product(minutes=1, variants=("V1",), complete=False)
+        # The event is about V2, and this answer does not say a word about it.
+        self.assertEqual(self.run_event(partial, topic="product.updated", source_id="V2"), ("pending", None))
+        self.assertEqual(self.rows("select error_class from raw_event where status = 'pending'"), [("partial_read",)])
+        self.assertEqual(self.run_event(partial, topic="product.updated", source_id="V1"), ("done", "applied_partly"))
+        self.assertEqual(self.variants(), [("V1", True), ("V2", True)])
+        # After its delete event and an empty read, no list is needed.
+        self.reader.set(PRODUCT, "501", partial)
+        ended = self.run_event(None, topic="product.deleted", source_id="V2")
+        self.assertEqual(ended, ("done", "applied_partly"))
+        self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
+
+    def test_deleted_variation_with_an_older_answer_of_the_parent(self) -> None:
+        self.run_event(product(minutes=9), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", product(minutes=1))  # so old that it still lists V2
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "gone"))
+        self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
+
+    def test_variation_that_is_back_when_its_parent_is_read(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", product(minutes=1))  # the later read lists V2 again
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "applied"))
+        self.assertEqual(self.variants(), [("V1", True), ("V2", True)])
+
+    def test_deleted_variation_waits_for_an_earlier_read(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        reading = self.start_read(product(minutes=1), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", product(variants=("V1",), complete=False))
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("pending", None))
+        self.assertEqual(self.finish(reading), ("done", "applied"))
+        self.settle()
+        self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
+
+    def test_later_read_keeps_the_variation(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        claim, _ = self.start_read(None, topic="product.deleted", source_id="V2")
+        self.run_event(product(minutes=1), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", product(variants=("V1",), complete=False))
+        self.assertEqual(self.finish(self.worker.read(claim)), ("done", "older"))
+        self.assertEqual(self.variants(), [("V1", True), ("V2", True)])
+
+    def test_shopify_event_never_leads_to_a_parent(self) -> None:
+        """There a product and a variant can have the same number."""
+        shopify = self.add_shop(self.acme, "other", platform="shopify")
+        self.run_event(product(variants=("700",)), topic="products/update", source_id="501", shop=shopify)
+        self.reader.set(PRODUCT, "501", None)
+        self.reader.requests.clear()
+        ended = self.run_event(None, topic="products/delete", source_id="700", shop=shopify)
+        self.assertEqual((ended, len(self.reader.requests)), (("done", "not_visible"), 1))
+        self.assertEqual((self.products(), self.variants()), ([("501", True)], [("700", True)]))
+        # The same for the product 700, which is no variant 700.
+        self.run_event(product("700", variants=("9",)), topic="products/update", source_id="700", shop=shopify)
+        self.assertEqual(self.run_event(None, topic="products/delete", source_id="700", shop=shopify)[1], "gone")
+        self.assertEqual(self.variants(), [("700", True), ("9", False)])
+
+    def test_variation_that_became_a_product(self) -> None:
+        self.run_event(product(variants=("V1", "700")), topic="product.updated", source_id="501")
+        self.run_event(product("700", minutes=1, variants=()), topic="product.updated", source_id="700")
+        self.reader.set(PRODUCT, "501", product(variants=("V1",)))
+        self.reader.requests.clear()
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="700"), ("done", "gone"))
+        self.assertEqual([request.source_id for request in self.reader.requests], ["700"])
+        self.assertEqual(self.products(), [("501", True), ("700", False)])
+        self.assertEqual(self.variants(), [("700", False), ("V1", True)])
+
+    def settle(self) -> None:
+        """Every event that waits gets its next try."""
+        self.make_due()
+        while self.worker.step():
+            self.make_due()
+
+    def test_parent_deleted_while_the_event_of_a_variation_reads(self) -> None:
+        reading = self.start_read(product(), topic="product.updated", source_id="V2")
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="501"), ("pending", None))
+        waiting = self.rows("select error_class from raw_event where status = 'pending'")
+        self.assertEqual(waiting, [("overlapping_read",)])
+        self.assertEqual(self.finish(reading), ("done", "applied"))
+        self.settle()
+        self.assertEqual((self.products(), self.variants()), ([("501", False)], [("V1", False), ("V2", False)]))
+
+    def test_variation_deleted_while_the_first_read_of_its_parent_is_open(self) -> None:
+        reading = self.start_read(product(), topic="product.created", source_id="501")
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("pending", None))
+        self.assertEqual(self.finish(reading), ("done", "applied"))
+        self.reader.set(PRODUCT, "501", product(variants=("V1",)))
+        self.settle()
+        self.assertEqual((self.products(), self.variants()), ([("501", True)], [("V1", True), ("V2", False)]))
+
+    def test_variation_stored_between_the_claim_and_the_apply_of_its_delete(self) -> None:
+        reading = self.start_read(product(), topic="product.created", source_id="501")
+        delete = self.start_read(None, topic="product.deleted", source_id="V2")
+        self.assertEqual(self.finish(reading), ("done", "applied"))
+        self.assertEqual(self.finish(delete), ("pending", None))
+        self.reader.set(PRODUCT, "501", product(variants=("V1",)))
+        self.settle()
+        self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
+
+    def test_other_reads_do_not_hold_a_delete_back(self) -> None:
+        self.start_read(order(), topic="order.updated")  # earlier, but no product
+        delete = self.start_read(None, topic="product.deleted", source_id="501")
+        self.start_read(product(), topic="product.updated", source_id="V2")  # later
+        self.assertEqual(self.finish(delete), ("done", "not_visible"))
+
+    def test_delete_while_the_other_worker_is_about_to_commit(self) -> None:
+        """Real workers. The product is written but not committed, so the delete sees no row, only the open claim."""
+        for number, (topic, source_id, deleted) in enumerate(
+            (("product.updated", "V2", "501"), ("product.created", "501", "V2"))
+        ):
+            with self.subTest(deleted=deleted):
+                self.rows("update raw_event set status = 'done' where status = 'pending'")
+                parent, first, second = (f"{name}{number}" for name in ("P", "V1", "V2"))
+                names = {"501": parent, "V2": second}
+                state = product(parent, variants=(first, second))
+                reading = self.start_read(state, topic=topic, source_id=names[source_id])
+                results = {}
+                with self.held_before_commit() as (holder, written, go_on):
+                    thread = threading.Thread(target=lambda: results.update(first=holder.apply(*reading)))
+                    thread.start()
+                    self.assertTrue(written.wait(10))
+                    ended = self.run_event(None, topic="product.deleted", source_id=names[deleted])
+                    go_on.set()
+                    thread.join(10)
+                self.assertEqual((ended, results["first"].outcome), (("pending", None), "applied"))
+                self.reader.set(PRODUCT, second, None)
+                self.reader.set(PRODUCT, parent, None if deleted == "501" else product(parent, variants=(first,)))
+                self.settle()
+                query = "select source_id from variant where gone_at is null and source_id like %s"
+                live = self.rows(query, f"%{number}")
+                self.assertEqual(live, [] if deleted == "501" else [(first,)])
 
     def test_second_read_gets_only_the_time_that_is_left(self) -> None:
         self.run_event(product(), topic="product.updated", source_id="501")
@@ -1510,6 +1666,23 @@ class MapperErrorsTest(WorkerTest):
         columns = "status, error_class, attempts, waits, next_attempt_at > now() + interval '29 minutes'"
         found = self.event(event, columns)
         self.assertEqual(found, ("pending", "no_reader", 0, 0, True))
+
+    def test_platform_without_a_reader_is_logged_once_for_each_shop(self) -> None:
+        other = self.add_shop(self.acme, "other")
+        with self.assertLogs("commerce_connector.worker", "INFO") as logs:
+            for shop in (self.shop, self.shop, other, self.shop, other):
+                self.run_event(NoReaderError(), shop=shop)
+        self.assertEqual(len(logs.output), 2, logs.output)
+        self.assertIn(f"of shop {self.shop}: order.updated, try 1: pending, no_reader", logs.output[0])
+        self.assertIn(f"of shop {other}:", logs.output[1])
+        with self.assertLogs("commerce_connector.worker", "WARNING"):  # other errors of the shop still show
+            self.run_event(TemporaryError())
+
+    def test_line_without_a_unit_price_is_stored(self) -> None:
+        first, second = order().lines
+        lines = (replace(first, quantity=Decimal(0), unit_price=None), second)
+        self.assertEqual(self.run_event(replace(order(), lines=lines)), ("done", "applied"))
+        self.assertEqual(self.rows("select quantity, unit_price from order_line order by 1"), [(0, None), (2, PRICE)])
 
     def test_unknown_status_is_stored_and_reported(self) -> None:
         steps = [

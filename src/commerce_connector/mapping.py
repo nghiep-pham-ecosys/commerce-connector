@@ -14,6 +14,9 @@ from commerce_connector.reader import PermanentError
 # https://shopify.dev/docs/api/admin-graphql/2026-10/scalars/Money and the texts of wc_format_decimal in WooCommerce:
 # https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/wc-formatting-functions.php
 AMOUNT = re.compile(r"-?[0-9]{1,30}(\.[0-9]{1,30})?", re.ASCII)
+# WooCommerce keeps the price of a product as somebody typed it, for example ".5" or "5.": wc_format_decimal without
+# `dp` in the same file only removes other characters.
+TYPED_PRICE = re.compile(r"-?([0-9]{1,30}(\.[0-9]{0,30})?|\.[0-9]{1,30})", re.ASCII)
 CURRENCY = re.compile(r"[A-Z]{3}", re.ASCII)
 TIME = re.compile(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d{1,9})?(Z|[+-]\d\d:\d\d)?", re.ASCII)
 NUMBER_ID = re.compile(r"[0-9]{1,20}", re.ASCII)
@@ -75,10 +78,10 @@ class Fields:
         """A text that may be left out. Both platforms also send an empty text for "none"."""
         return None if self.is_null(name) else self.text(name) or None
 
-    def amount(self, name: str) -> Decimal:
+    def amount(self, name: str, form: re.Pattern = AMOUNT) -> Decimal:
         """Money. It must be a text: a JSON number was a float at the platform."""
         value = self.value(name)
-        if not isinstance(value, str) or not AMOUNT.fullmatch(value):
+        if not isinstance(value, str) or not form.fullmatch(value):
             raise self.wrong(name, "is not an amount in a text")
         return Decimal(value)
 

@@ -84,9 +84,9 @@ WOOCOMMERCE_PRODUCT = {
 def shopify_order(payment: str | None, delivery: str, cancelled: bool) -> tuple[str, str]:
     """The common status and the source status, for example "PAID/UNFULFILLED"."""
     source = f"{payment or 'null'}/{delivery}" + ("/CANCELLED" if cancelled else "")
+    if cancelled:
+        return CANCELLED, source  # a fact of its own, whatever the two values say
     if payment not in SHOPIFY_PAYMENT or delivery not in SHOPIFY_DELIVERY_DONE:
         return UNKNOWN, source
-    if cancelled:
-        return CANCELLED, source
     status = SHOPIFY_PAYMENT[payment]
     return (COMPLETED if status == PAID and SHOPIFY_DELIVERY_DONE[delivery] else status), source

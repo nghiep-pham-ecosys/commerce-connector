@@ -143,7 +143,9 @@ def is_stale(claim: Claim, state: State | None) -> bool:
 def for_parent(claim: Claim, state: State | None) -> Claim:
     """An event with the id of a WooCommerce variation is applied to its parent product (docs/data-model.md)."""
     read = claim.read
-    if read.platform != "woocommerce" or not isinstance(state, Product) or state.source_id == read.source_id:
+    if read.platform != "woocommerce" or read.variation_id is not None:
+        return claim
+    if not isinstance(state, Product) or state.source_id == read.source_id:
         return claim
     return replace(claim, read=replace(read, source_id=state.source_id, variation_id=read.source_id))
 
@@ -157,12 +159,30 @@ def misses_location(claim: Claim, state: State | None) -> bool:
     )
 
 
+def misses_variation(claim: Claim, state: State | None) -> bool:
+    """The same for a partial list of variations, unless the variation is proven to be gone."""
+    read = claim.read
+    return (
+        isinstance(state, Product)
+        and not state.complete
+        and read.variation_id is not None
+        and not read.variation_gone
+        and read.variation_id not in [variant.source_id for variant in state.variants]
+    )
+
+
+def names_a_variation(read: model.Read) -> bool:
+    """Can the id of this event be the id of a variation? Only WooCommerce sends such events."""
+    return read.platform == "woocommerce" and read.resource is Resource.PRODUCT
+
+
 class Worker:
     def __init__(self, reader: Reader, settings: Settings | None = None, dbname: str | None = None) -> None:
         self.reader = reader
         self.settings = settings or Settings()
         self.dbname = dbname
         self.stopping = False
+        self._without_reader: set[UUID] = set()  # shops that the log has named already
 
     def run(self) -> None:
         """Work until `stopping` is set. The event in hand is finished first."""
@@ -190,9 +210,9 @@ class Worker:
             return False
         try:
             try:
-                state = self.read(claim)
+                claim, state = self.read(claim)
                 self._report_unknown_status(claim, state)
-                ending = self.apply(for_parent(claim, state), state)
+                ending = self.apply(claim, state)
             except LeaseLost:
                 raise
             except Exception as error:
@@ -206,6 +226,10 @@ class Worker:
             return True
         result = ending.outcome or ending.error_class
         level = logging.ERROR if ending.status == "dead" else logging.WARNING if ending.error_class else logging.INFO
+        if ending.error_class == NoReaderError.kind:
+            # Every event of the shop comes back again and again. One line for each shop is enough.
+            level = logging.DEBUG if claim.read.shop_id in self._without_reader else logging.WARNING
+            self._without_reader.add(claim.read.shop_id)
         logger.log(
             level,
             "event %s of shop %s: %s, try %s: %s, %s",
@@ -239,31 +263,25 @@ class Worker:
                     where s.tenant_id = e.tenant_id and s.id = e.shop_id
                       and e.tenant_id = %s and e.id = %s and e.status = 'claimed' and e.claim_token = %s
                     returning e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id,
-                              e.source_location_id, s.platform, s.authorization_number,
-                              (select p.source_id from variant v
-                               join product p on p.tenant_id = v.tenant_id and p.shop_id = v.shop_id
-                                 and p.id = v.product_id
-                               where v.tenant_id = e.tenant_id and v.shop_id = e.shop_id
-                                 and v.source_id = e.source_id and p.source_id <> e.source_id),
-                              e.read_number, clock_timestamp()
+                              e.source_location_id, s.platform, s.authorization_number, e.read_number, clock_timestamp()
                     """,
                     (tenant_id, event_id, token),
                 ).fetchone()
-        if event is None:
-            return None  # the lease ended before we could start
-        topic, attempts, waits, source_updated_at, source_id, location_id, *shop, number, fetched_at = event
-        platform, authorization_number, parent_id = shop
-        resource, after_delete = parse_topic(topic)
-        if platform != "woocommerce" or resource is not Resource.PRODUCT:
-            parent_id = None  # only there do variations send events, and only there do both share one kind of id
-        read = model.Read(
-            tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, number, fetched_at
-        )
+                if event is None:
+                    return None  # the lease ended before we could start
+                topic, attempts, waits, source_updated_at, source_id, location_id, *shop, number, fetched_at = event
+                platform, authorization_number = shop
+                resource, after_delete = parse_topic(topic)
+                read = model.Read(
+                    tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, number, fetched_at
+                )
+                parent_id = self._parent_of(conn, read)
         return Claim(
             event_id, token, topic, attempts, waits, source_updated_at, authorization_number, parent_id, read
         )
 
-    def read(self, claim: Claim) -> State | None:
+    def read(self, claim: Claim) -> tuple[Claim, State | None]:
+        """The state, and the claim. The claim changes if the parent of a variation was read in its place."""
         read = claim.read
         if read.resource is None:
             # Stored by another version of the intake. It must not stop the worker.
@@ -275,13 +293,20 @@ class Worker:
         try:
             state = self.reader.read(request, self.settings.read_timeout)
             if state is None and claim.parent_id is not None:
-                # The variation was deleted. The list of its parent says what is left. If the parent is gone too,
-                # its own delete event proves that.
+                # The variation does not exist. The list of its parent says what is left.
                 left = self.settings.read_timeout - (time.monotonic() - started)
                 if left <= 0:
                     raise TemporaryError("no time is left to read the parent product")
                 state = self.reader.read(replace(request, source_id=claim.parent_id), left)
-            return state
+                # A product that is deleted without the trash sends no event of its own, only its variations do.
+                # So after the delete of a variation, an empty read of the parent counts as its delete
+                # (ADR 0002, section 3). After any other event it proves nothing.
+                if state is not None or read.after_delete:
+                    read = replace(
+                        read, source_id=claim.parent_id, variation_id=read.source_id, variation_gone=read.after_delete
+                    )
+                    claim = replace(claim, read=read)
+            return claim, state
         finally:
             seconds = time.monotonic() - started
             if seconds > self.settings.read_timeout:
@@ -294,6 +319,7 @@ class Worker:
 
     def apply(self, claim: Claim, state: State | None) -> Ending:
         """Write the model and close the event in one transaction."""
+        claim = for_parent(claim, state)
         read = claim.read
         with self._connect() as conn, db.tenant_transaction(conn, read.tenant_id):
             status, window = self._shop(conn, read)
@@ -303,10 +329,13 @@ class Worker:
                 ending = self._wait_for_shop()
             else:
                 others = self._others_reading(conn, claim)
+                if state is None and read.after_delete and claim.parent_id is None and self._parent_of(conn, read):
+                    # Another read stored the variation after our claim. The next try finds its parent.
+                    raise model.OverlapError
                 outcome = model.store(conn, read, state, others_reading=others, order_window_days=window)
                 # What a stale or partial read says is still true, so it stays stored if it is newer than the
                 # copy. But the event is not done.
-                if misses_location(claim, state):
+                if misses_location(claim, state) or misses_variation(claim, state):
                     ending = self._retry(claim, "partial_read")
                 elif is_stale(claim, state) and not model.knows_change(
                     conn, read, claim.source_updated_at.replace(microsecond=0)
@@ -412,6 +441,23 @@ class Worker:
         ).fetchone()
 
     @staticmethod
+    def _parent_of(conn: psycopg.Connection, read: model.Read) -> str | None:
+        """The product of a stored variation with the id of this event. An id that is a stored product has none."""
+        if not names_a_variation(read):
+            return None
+        row = conn.execute(
+            """
+            select p.source_id from variant v
+            join product p on p.tenant_id = v.tenant_id and p.shop_id = v.shop_id and p.id = v.product_id
+            where v.tenant_id = %(tenant)s and v.shop_id = %(shop)s and v.source_id = %(id)s
+              and not exists (select 1 from product own
+                              where own.tenant_id = %(tenant)s and own.shop_id = %(shop)s and own.source_id = %(id)s)
+            """,
+            {"tenant": read.tenant_id, "shop": read.shop_id, "id": read.source_id},
+        ).fetchone()
+        return row[0] if row else None
+
+    @staticmethod
     def _log_dead(conn: psycopg.Connection) -> None:
         """Events that the claim closed itself: their last worker never reported back."""
         rows = conn.execute("select shop_id, count(*) from take_unlogged_dead() group by shop_id").fetchall()
@@ -422,19 +468,21 @@ class Worker:
     def _others_reading(conn: psycopg.Connection, claim: Claim) -> bool:
         """Is a read of this resource open that started before ours? A later one cannot bring old news.
 
-        Another worker may hold a lower number that is not committed yet. Its event then shows no number, or
-        the lower one of an earlier try, so both count.
+        In WooCommerce the event of a variation reads its product, and nobody knows yet which one. So there every
+        open read of a product counts. Another worker may hold a lower number that is not committed yet. Its event
+        then shows no number, or the lower one of an earlier try, so both count.
         """
         rows = conn.execute(
             """
             select topic from raw_event
-            where tenant_id = %s and shop_id = %s and source_id = %s and status = 'claimed' and id <> %s
+            where tenant_id = %s and shop_id = %s and (source_id = %s or %s) and status = 'claimed' and id <> %s
               and (read_number is null or read_number < %s)
             """,
             (
                 claim.read.tenant_id,
                 claim.read.shop_id,
                 claim.read.source_id,
+                names_a_variation(claim.read),
                 claim.event_id,
                 claim.read.read_number,
             ),

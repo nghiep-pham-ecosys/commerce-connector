@@ -5,5 +5,8 @@ alter table shop_order
     add column total_current  numeric,  -- after edits and returns
     add column total_refunded numeric;  -- the money that went back, zero or more
 
--- Units that are left after edits and returns.
-alter table order_line add column quantity_current numeric;
+alter table order_line
+    -- Units that are left after edits and returns.
+    add column quantity_current numeric,
+    -- A line of WooCommerce can have an amount and no units. It has no unit price, and none is made up.
+    alter column unit_price drop not null;
