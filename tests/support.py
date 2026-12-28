@@ -1,0 +1,179 @@
+"""Shared by the tests: a database per test class, and synthetic rows.
+
+Each class creates its own database and drops it, so development data is never touched. Tests read and
+write as connector_app. The superuser only prepares and inspects.
+"""
+
+import os
+import secrets
+import unittest
+from uuid import UUID
+
+import psycopg
+from psycopg import sql
+
+from commerce_connector import db
+from commerce_connector.migrate import migrate
+from commerce_connector.setup_database import setup_database
+
+TENANT_TABLES = (
+    "tenant",
+    "shop",
+    "raw_event",
+    "product",
+    "variant",
+    "shop_order",
+    "order_line",
+    "inventory_level",
+)
+
+
+class ScratchDatabaseTest(unittest.TestCase):
+    """An empty database with the roles in place."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        cls.dbname = f"connector_test_{os.getpid()}_{secrets.token_hex(4)}"
+        try:
+            db.connect(db.ADMIN_ROLE, dbname="postgres").close()
+        except psycopg.OperationalError as error:
+            # An error, not a skip: a run without Postgres proves nothing about the tenants.
+            raise RuntimeError(
+                f"These tests need Postgres at {db.host()}:{db.port()}. Start it with `just db-up`.\n{error}"
+            ) from None
+        cls.addClassCleanup(cls._drop_database)
+        setup_database(cls.dbname)
+
+    @classmethod
+    def _drop_database(cls) -> None:
+        with db.connect(db.ADMIN_ROLE, dbname="postgres") as admin:
+            admin.execute(sql.SQL("drop database if exists {} with (force)").format(sql.Identifier(cls.dbname)))
+
+    def connect(self, role: str = db.APP_ROLE) -> psycopg.Connection:
+        conn = db.connect(role, dbname=self.dbname)
+        self.addCleanup(conn.close)
+        # A test that waits for a lock must fail, not hang.
+        conn.execute("set statement_timeout = '5s'")
+        return conn
+
+
+class MigratedDatabaseTest(ScratchDatabaseTest):
+    """A database with all migrations. `self.app` is a connection as connector_app."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        super().setUpClass()
+        with db.connect(db.OWNER_ROLE, dbname=cls.dbname) as owner:
+            migrate(owner)
+
+    def setUp(self) -> None:
+        # As superuser, because no other role may remove these rows.
+        with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
+            admin.execute("truncate tenant cascade")
+        self.app = self.connect()
+
+    def as_tenant(self, tenant_id: UUID, query: str, params: tuple = ()) -> list[tuple]:
+        """Run one statement as connector_app in the transaction of one tenant."""
+        with db.tenant_transaction(self.app, tenant_id):
+            cursor = self.app.execute(query, params)
+            return cursor.fetchall() if cursor.description else []
+
+    def add_tenant(self, label: str) -> UUID:
+        tenant_id = self.app.execute("select uuidv7()").fetchone()[0]
+        self.as_tenant(tenant_id, "insert into tenant (id, label) values (%s, %s)", (tenant_id, label))
+        return tenant_id
+
+    def add_shop(self, tenant_id: UUID, name: str, status: str = "active") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into shop (tenant_id, platform, base_url, shop_key, status)
+            values (%s, 'woocommerce', %s, %s, %s) returning id
+            """,
+            (tenant_id, f"https://{name}.example.com", f"key-{name}", status),
+        )[0][0]
+
+    def add_event(self, tenant_id: UUID, shop_id: UUID, delivery_key: str) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id)
+            values (%s, %s, %s, 'order.updated', '1001') returning id
+            """,
+            (tenant_id, shop_id, delivery_key),
+        )[0][0]
+
+    def add_product(self, tenant_id: UUID, shop_id: UUID, source_id: str = "P1") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into product
+                (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, fetched_at)
+            values (%s, %s, %s, 'Blue mug', 'active', 'publish', now(), now()) returning id
+            """,
+            (tenant_id, shop_id, source_id),
+        )[0][0]
+
+    def add_variant(self, tenant_id: UUID, shop_id: UUID, product_id: UUID, source_id: str = "V1") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into variant
+                (tenant_id, shop_id, product_id, source_id, source_item_id, price, currency,
+                 source_updated_at, fetched_at)
+            values (%s, %s, %s, %s, 'I1', 12.50, 'USD', now(), now()) returning id
+            """,
+            (tenant_id, shop_id, product_id, source_id),
+        )[0][0]
+
+    def add_order(self, tenant_id: UUID, shop_id: UUID, source_id: str = "O1") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into shop_order
+                (tenant_id, shop_id, source_id, order_number, status, source_status, total, currency,
+                 source_created_at, source_updated_at, fetched_at)
+            values (%s, %s, %s, '1001', 'paid', 'processing', 25, 'USD', now(), now(), now()) returning id
+            """,
+            (tenant_id, shop_id, source_id),
+        )[0][0]
+
+    def add_line(self, tenant_id: UUID, order_id: UUID, source_id: str = "L1") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into order_line
+                (tenant_id, order_id, source_id, title, quantity, unit_price, currency, source_updated_at)
+            values (%s, %s, %s, 'Blue mug', 2, 12.50, 'USD', now()) returning id
+            """,
+            (tenant_id, order_id, source_id),
+        )[0][0]
+
+    def add_level(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into inventory_level
+                (tenant_id, shop_id, source_item_id, source_location_id, available, source_updated_at, fetched_at)
+            values (%s, %s, 'I1', 'default', 7, now(), now()) returning id
+            """,
+            (tenant_id, shop_id),
+        )[0][0]
+
+    def add_everything(self, name: str) -> dict[str, UUID]:
+        """One tenant with one row in every table. Returns the ids by table name."""
+        tenant = self.add_tenant(name)
+        shop = self.add_shop(tenant, name)
+        product = self.add_product(tenant, shop)
+        order = self.add_order(tenant, shop)
+        return {
+            "tenant": tenant,
+            "shop": shop,
+            "raw_event": self.add_event(tenant, shop, "D1"),
+            "product": product,
+            "variant": self.add_variant(tenant, shop, product),
+            "shop_order": order,
+            "order_line": self.add_line(tenant, order),
+            "inventory_level": self.add_level(tenant, shop),
+        }

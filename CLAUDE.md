@@ -13,8 +13,17 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 
 | Command | Does |
 |---|---|
-| `just ci` | everything CI runs: unit tests, actionlint, gitleaks |
-| `just test` | unit tests (`unittest`, files `tests/test_*.py`) |
+| `just ci` | everything CI runs: all tests, actionlint, gitleaks. Starts Postgres and leaves it running |
+| `just db-up`, `just db-down` | start and stop Postgres on `127.0.0.1:55440`; the volume stays |
+| `just db-migrate` | create the roles and the development database, apply the migrations |
+| `just test` | all tests (`unittest`, files `tests/test_*.py`); fails without Postgres |
+
+## Database rules
+
+- A new tenant table gets its policy and grants in the same migration, right after `create table`
+  (`src/commerce_connector/migrations/0001_tenant_tables.sql` shows the pattern). A test fails otherwise.
+- Never change a migration that is on `main`. Write a new file.
+- Work on tenant data only inside `db.tenant_transaction`.
 
 ## Ship
 

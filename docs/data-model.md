@@ -1,6 +1,8 @@
 # Common data model
 
-Status: **planned**. No table exists yet. Issue [#2] brings the first migrations. Platform links were checked on 2026-12-28.
+Status: **partly built**. The eight tables of [#2] exist
+([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)). The other tables and all mappers are
+planned. Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -30,9 +32,9 @@ erDiagram
         uuid id PK
         uuid tenant_id FK
         text platform "shopify or woocommerce"
-        text base_url "normalised, unique per platform"
+        text base_url "normalised, unique in the whole system"
         text shop_key "found by intake, unique per platform"
-        text currency
+        text currency "null until the first read"
         text status "active, paused or authorize again"
         int order_window_days "null means no limit"
         timestamptz last_claimed_at
@@ -195,7 +197,8 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   [text with two decimals](https://developer.woocommerce.com/docs/apis/rest-api/). The `dp` parameter changes that, so the
   client must ask for enough decimals. Amounts are in the shop currency, and the connector does not round them.
 - **Status.** The common value comes from a short list. The platform's own value stays in `source_status`. A value that
-  is not on the list becomes `unknown` and is reported. It is not guessed.
+  is not on the list becomes `unknown` and is reported. It is not guessed. The list comes with the mappers ([#7]); the
+  database does not check it yet.
 - **Gone.** A row that no longer exists at the source gets `gone_at`. It is not removed. Order lines are the exception:
   they are replaced together with their order. When a row counts as gone:
   [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply).
