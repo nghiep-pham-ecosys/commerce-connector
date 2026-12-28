@@ -11,6 +11,7 @@ from support import MigratedDatabaseTest
 
 LEASE = timedelta(minutes=2)
 MAX_ATTEMPTS = 3
+MAX_CLOSED = 100  # c_max_closed in claim_event
 
 CALLS = {
     "find_shop": "select * from find_shop('woocommerce', 'key-acme')",
@@ -203,6 +204,36 @@ class ClaimEventTest(MigratedDatabaseTest):
         self.as_tenant(self.acme, "update raw_event set attempts = 5, error_class = 'timeout'")
         self.assertIsNone(self.claim())
         self.assertEqual(self.event(event, "status, attempts, error_class"), ("dead", 5, "timeout"))
+
+    def add_exhausted_events(self, count: int) -> None:
+        self.as_tenant(
+            self.acme,
+            """
+            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id, attempts)
+            select %s, %s, 'X' || n, 'order.updated', '1001', %s from generate_series(1, %s) n
+            """,
+            (self.acme, self.acme_shop, MAX_ATTEMPTS, count),
+        )
+
+    def dead(self) -> int:
+        return self.as_tenant(self.acme, "select count(*) from raw_event where status = 'dead'")[0][0]
+
+    def test_one_call_closes_a_limited_number_and_the_next_goes_on(self) -> None:
+        self.add_exhausted_events(2 * MAX_CLOSED + 1)
+        healthy = self.add_event(self.acme, self.acme_shop, "D1")
+        for expected in (MAX_CLOSED, 2 * MAX_CLOSED):
+            self.assertIsNone(self.claim())
+            self.assertEqual(self.dead(), expected)
+        self.assertEqual(self.claim()[0], healthy)
+        self.assertEqual(self.dead(), 2 * MAX_CLOSED + 1)
+
+    def test_exhausted_events_of_one_shop_do_not_stop_another(self) -> None:
+        self.add_exhausted_events(MAX_CLOSED + 1)
+        event = self.add_event(self.example, self.example_shop, "D1")
+        # The shop with the exhausted events is asked first.
+        self.as_tenant(self.example, "update shop set last_claimed_at = now()")
+        self.assertEqual(self.claim()[0], event)
+        self.assertEqual(self.dead(), MAX_CLOSED)
 
     def test_events_of_a_paused_shop_wait_and_lose_no_try(self) -> None:
         event = self.add_event(self.acme, self.acme_shop, "D1")

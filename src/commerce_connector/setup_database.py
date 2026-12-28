@@ -21,12 +21,17 @@ ROLE_ATTRIBUTES = {
 SETUP_LOCK = 7_301_001
 
 
+class SetupError(Exception):
+    """The server is in a state that this step does not repair on its own."""
+
+
 def setup_database(dbname: str) -> None:
     with db.connect(db.ADMIN_ROLE, dbname="postgres") as admin:
         # Roles belong to the whole server, so two setups at once would collide.
         admin.execute("select pg_advisory_lock(%s)", (SETUP_LOCK,))
         for role, attributes in ROLE_ATTRIBUTES.items():
             _ensure_role(admin, role, attributes)
+        _check_app_memberships(admin)
 
         # connector_owner must hand the router functions to connector_router, which needs the right to
         # switch to that role. Without INHERIT, ordinary statements of the owner stay under the policies.
@@ -37,11 +42,29 @@ def setup_database(dbname: str) -> None:
         )
 
         database = sql.Identifier(dbname)
-        if not admin.execute("select 1 from pg_database where datname = %s", (dbname,)).fetchone():
+        found = admin.execute(
+            "select datdba::regrole::text from pg_database where datname = %s", (dbname,)
+        ).fetchone()
+        if found and found[0] != db.OWNER_ROLE:
+            raise SetupError(
+                f"database {dbname} belongs to {found[0]}, not to {db.OWNER_ROLE}. "
+                "Set CONNECTOR_DB_NAME to another name, or change the owner."
+            )
+        if not found:
             admin.execute(sql.SQL("create database {} owner {}").format(database, sql.Identifier(db.OWNER_ROLE)))
         # By default every role may connect and create temporary tables.
         admin.execute(sql.SQL("revoke all on database {} from public").format(database))
         admin.execute(sql.SQL("grant connect on database {} to {}").format(database, sql.Identifier(db.APP_ROLE)))
+
+
+def _check_app_memberships(admin: psycopg.Connection) -> None:
+    """A role that connector_app belongs to could carry it past the policies."""
+    roles = admin.execute(
+        "select roleid::regrole::text from pg_auth_members where member = %s::regrole order by 1", (db.APP_ROLE,)
+    ).fetchall()
+    if roles:
+        names = ", ".join(name for (name,) in roles)
+        raise SetupError(f"{db.APP_ROLE} must not be a member of any role. Revoke: {names}")
 
 
 def _ensure_role(admin: psycopg.Connection, role: str, attributes: str) -> None:

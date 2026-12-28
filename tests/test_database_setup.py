@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from psycopg import sql
+
 from commerce_connector import db
-from commerce_connector.setup_database import setup_database
+from commerce_connector.setup_database import SetupError, setup_database
 from support import ScratchDatabaseTest
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -45,6 +47,23 @@ class SetupTest(ScratchDatabaseTest):
     def test_second_setup_is_harmless(self) -> None:
         setup_database(self.dbname)
         self.assertEqual(self.connect().execute("select current_user").fetchone(), (db.APP_ROLE,))
+
+    def test_application_in_another_role_is_refused(self) -> None:
+        admin = self.connect(db.ADMIN_ROLE)
+        # Roles belong to the whole server, so the grant must go away even if the test fails.
+        self.addCleanup(setup_database, self.dbname)
+        self.addCleanup(admin.execute, "revoke pg_monitor from connector_app")
+        admin.execute("grant pg_monitor to connector_app")
+        with self.assertRaisesRegex(SetupError, "connector_app must not be a member .* pg_monitor"):
+            setup_database(self.dbname)
+
+    def test_database_of_another_owner_is_refused(self) -> None:
+        admin = self.connect(db.ADMIN_ROLE)
+        name = f"{self.dbname}_foreign"
+        self.addCleanup(admin.execute, sql.SQL("drop database if exists {}").format(sql.Identifier(name)))
+        admin.execute(sql.SQL("create database {}").format(sql.Identifier(name)))
+        with self.assertRaisesRegex(SetupError, f"{name} belongs to postgres, not to connector_owner"):
+            setup_database(name)
 
     def test_owner_gets_no_router_rights_without_asking(self) -> None:
         row = self.connect(db.ADMIN_ROLE).execute(

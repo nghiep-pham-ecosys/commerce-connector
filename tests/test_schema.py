@@ -22,6 +22,8 @@ GLOBAL_KEYS = {
     "shop_base_url_key",  # a shop belongs to one tenant in the whole system
     "shop_platform_shop_key_key",  # the intake must find one shop before it knows the tenant
 }
+# A primary key shows that an id exists, but only to somebody who already knows the random id (ADR 0001).
+PRIMARY_KEYS = {f"{table}_pkey" for table in TENANT_TABLES}
 
 
 def forbidden_columns(conn: psycopg.Connection) -> set[tuple[str, str]]:
@@ -133,13 +135,13 @@ class KeyTest(MigratedDatabaseTest):
                     where a.attrelid = k.conrelid and a.attnum = any (k.conkey))
             from pg_constraint k
             join pg_class c on c.oid = k.conrelid
-            where c.relname = any (%s) and k.contype in ('f', 'u')
+            where c.relname = any (%s) and k.contype in ('f', 'u', 'p')
             """,
             (list(TENANT_TABLES),),
         ).fetchall()
         self.assertTrue(keys)
         without_tenant = {name for name, _, columns in keys if "tenant_id" not in columns}
-        self.assertEqual(without_tenant, GLOBAL_KEYS)
+        self.assertEqual(without_tenant, GLOBAL_KEYS | PRIMARY_KEYS)
         # A unique index without a constraint would escape the check above.
         loose = self.connect(db.ADMIN_ROLE).execute(
             """

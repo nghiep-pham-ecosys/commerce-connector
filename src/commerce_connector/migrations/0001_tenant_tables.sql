@@ -6,6 +6,8 @@
 --     Without a tenant the setting is missing or empty, nullif() makes it null, and no row matches.
 --   * Foreign keys and unique keys contain tenant_id. Postgres does not apply row security to these
 --     checks, so a key without it could link to a row of another tenant, or reveal that it exists.
+--     Accepted exceptions: two keys of shop (see there), and the primary keys. A primary key shows that
+--     an id exists, but only to somebody who already knows that random id.
 --
 -- connector_app never gets TRUNCATE, because row security does not apply to it. It gets DELETE only
 -- where rows are really removed. Rows that are gone at the source get gone_at instead.

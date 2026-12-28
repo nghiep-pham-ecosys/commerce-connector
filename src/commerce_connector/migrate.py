@@ -10,12 +10,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import psycopg
+from psycopg.pq import TransactionStatus
 
 from commerce_connector import db
 
 MIGRATIONS_DIR = Path(__file__).parent / "migrations"
 FILE_NAME = re.compile(r"(\d{4})_[a-z0-9_]+\.sql")
-# A file that ends the transaction itself could leave half of its work behind.
+# A file that ends the transaction itself could leave half of its work behind. This early check catches
+# common forms only, before anything runs. _apply() catches every form, but only after the file ran.
 TRANSACTION_CONTROL = re.compile(
     rb"^\s*(begin|start\s+transaction|commit|rollback|abort)(\s+(work|transaction))?\s*;", re.I | re.M
 )
@@ -24,7 +26,7 @@ MIGRATION_LOCK = 7_301_002
 
 
 class MigrationError(Exception):
-    """The files and the database do not fit together. Nothing more was applied."""
+    """The files are wrong, or they do not fit the database. No later file was applied."""
 
 
 @dataclass(frozen=True)
@@ -73,17 +75,31 @@ def migrate(conn: psycopg.Connection, directory: Path = MIGRATIONS_DIR) -> list[
         _check_history(applied, migrations)
         pending = migrations[len(applied) :]
         for migration in pending:
-            with conn.transaction():
-                conn.execute(migration.body)
-                conn.execute(
-                    "insert into public.schema_migration (name, sha256) values (%s, %s)",
-                    (migration.name, migration.sha256),
-                )
+            _apply(conn, migration)
         return [migration.name for migration in pending]
     finally:
         # After a lost connection there is nothing to unlock: the server released the lock.
         if not conn.broken:
             conn.execute("select pg_advisory_unlock(%s)", (MIGRATION_LOCK,))
+
+
+def _apply(conn: psycopg.Connection, migration: Migration) -> None:
+    with conn.transaction():
+        before = conn.execute("select pg_current_xact_id()").fetchone()
+        conn.execute(migration.body)
+        # "commit; begin;" and "commit and chain" leave a transaction open, but it is another one.
+        if (
+            conn.info.transaction_status != TransactionStatus.INTRANS
+            or conn.execute("select pg_current_xact_id()").fetchone() != before
+        ):
+            raise MigrationError(
+                f"{migration.name}: the file ended the transaction of the runner. It is not recorded, "
+                "but a part of it may be stored. Check the database by hand."
+            )
+        conn.execute(
+            "insert into public.schema_migration (name, sha256) values (%s, %s)",
+            (migration.name, migration.sha256),
+        )
 
 
 def _check_history(applied: list[tuple[str, str]], migrations: list[Migration]) -> None:

@@ -107,6 +107,25 @@ class MigrateTest(ScratchDatabaseTest):
                 with self.assertRaisesRegex(MigrationError, "opens and ends the transaction"):
                     load(self.folder)
 
+    def test_hidden_end_of_the_transaction_is_found_after_the_file(self) -> None:
+        # Forms that the early check does not see.
+        forms = {
+            "end": "create table hidden (id integer);\nend;",
+            "one line": "create table hidden (id integer); commit;",
+            "chain": "create table hidden (id integer);\ncommit and chain;",
+            "comment": "create table hidden (id integer);\n/* x */ commit;",
+            "new transaction": "create table hidden (id integer); commit; begin;",
+        }
+        self.write("0004_never.sql", "insert into step (label) values ('never');")
+        for name, text in forms.items():
+            with self.subTest(name):
+                self.write("0003_third.sql", text)
+                with self.assertRaisesRegex(MigrationError, "0003_third.sql: the file ended the transaction"):
+                    migrate(self.owner, self.folder)
+                self.assertEqual(self.recorded(), ["0001_first.sql", "0002_second.sql"])
+                self.assertEqual(self.steps(), ["second"])
+                self.owner.execute("drop table hidden")
+
     def test_empty_folder_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as empty, self.assertRaisesRegex(MigrationError, "no migration files"):
             migrate(self.owner, Path(empty))

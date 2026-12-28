@@ -40,6 +40,8 @@ $$;
 
 -- For the worker: claim one due event (ADR 0002, section 3). Returns one row, or none.
 -- The caller commits at once. The claim must be stored before the platform is asked.
+-- No row can also mean that a shop still has more events to close than one call may close.
+-- Nothing is lost then: the next call goes on from there.
 create function claim_event(p_lease interval, p_max_attempts integer)
 returns table (event_id uuid, tenant_id uuid, shop_id uuid, claim_token uuid)
 language plpgsql volatile security definer
@@ -47,6 +49,10 @@ set search_path = pg_catalog, public, pg_temp
 as $$
 #variable_conflict use_column
 declare
+    -- How many events one call may close per shop. Each step reads the index from its start again, past
+    -- the entries that this same call has just closed, so the time grows with the square of this number.
+    c_max_closed constant integer := 100;
+    v_closed integer;
     v_shop  record;
     v_event record;
     v_token uuid := gen_random_uuid();
@@ -67,6 +73,7 @@ begin
         where s.status = 'active'
         order by s.last_claimed_at nulls first, s.id
     loop
+        v_closed := 0;
         loop
             -- Due means: waiting and its time has come, or claimed by a worker whose lease has ended.
             -- SKIP LOCKED leaves an event alone that another worker is claiming at this moment.
@@ -95,6 +102,9 @@ begin
                         else coalesce(e.error_class, 'out_of_tries')
                     end
                 where e.id = v_event.id;
+                v_closed := v_closed + 1;
+                -- Enough for this shop. Go on to the next one, so that the others are still served.
+                exit when v_closed >= c_max_closed;
                 continue;
             end if;
 

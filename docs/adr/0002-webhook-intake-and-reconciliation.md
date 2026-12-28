@@ -86,7 +86,8 @@ the source. A repeated delivery gets a 200 and changes nothing.
 1. **Claim.** A short transaction takes one due event with `FOR UPDATE SKIP LOCKED`, writes a lease and a random claim
    token, and commits. The shop with the oldest `last_claimed_at` comes first, so a busy shop cannot block the others.
    The claim skips shops that are not active, so the events of a paused shop wait and lose no try. It never waits for
-   another worker: if the shop row is locked, `last_claimed_at` is left alone.
+   another worker: if the shop row is locked, `last_claimed_at` is left alone. A transaction that updates a shop row
+   must therefore stay short and never span an HTTP call: while the row is locked, the turns between shops do not work.
 2. **Read.** The worker asks the platform for the resource. No database transaction is open during this call.
 3. **Apply.** One transaction closes the event and writes the common model.
 
@@ -125,6 +126,8 @@ read of a live resource clears `gone_at`. The WooCommerce topics for "restored" 
 claim time, so an event that kills the process also runs out of tries. A wait for the rate budget gives the try back.
 After the last try the event moves to the dead-letter list, which is a status in the same table, with an error class
 and no payload. If the last try ended in a crash, the claim step moves it there. It can be replayed.
+One claim moves at most 100 such events per shop and then asks the next shop, so an empty answer can mean that more are
+left, and the next call goes on from there.
 
 ### 4. Reconciliation is the source of correctness
 

@@ -64,6 +64,8 @@ nothing (section 3).
   connect the shop learns that it is taken. This is accepted. For WooCommerce the address is separate from the random
   webhook key.
   Two different addresses that lead to the same site are not detected.
+- Primary keys are a third, accepted exception. They hold the id alone, so they show that an id exists, but only to
+  somebody who already knows that random UUID.
 
 Three database roles:
 
