@@ -1,0 +1,13 @@
+# Changes here will be overwritten by Copier. Do not edit by hand; run `copier update`.
+_commit: v0.1.0
+_src_path: gh:nghiep-pham-ecosys/tmpl-project
+area: lab
+content_licence: true
+copyright_holder: Nghiep Pham
+copyright_year: 2026
+description: A multi-tenant connector that keeps orders and stock in step between
+    online shops and one common model.
+project_name: commerce-connector
+python: true
+status: active
+visibility: public
