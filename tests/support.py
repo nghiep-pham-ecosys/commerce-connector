@@ -6,6 +6,10 @@ write as connector_app. The superuser only prepares and inspects.
 
 import os
 import secrets
+import select
+import socket
+import threading
+import time
 import unittest
 from uuid import UUID
 
@@ -191,3 +195,73 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             "order_line": self.add_line(tenant, order),
             "inventory_level": self.add_level(tenant, shop),
         }
+
+
+class SilentProxy:
+    """A TCP proxy in front of Postgres that can stop to pass data on without closing a connection."""
+
+    def __init__(self, query: bytes, write: bytes) -> None:
+        # What the client sends when a case begins. Without TLS, SQL is readable on the wire.
+        self.marks = {"connect": b"", "query": query, "commit": b"COMMIT", "answer to commit": b"COMMIT"}
+        self.write = write
+        self.target = (db.host(), db.port())
+        self.silent_from = "never"
+        self.silent = 0  # how many connections went silent so far
+        self.pairs: dict[socket.socket, socket.socket] = {}
+        self.clients: set[socket.socket] = set()
+        self.muted: set[socket.socket] = set()
+        self.wrote: set[socket.socket] = set()
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=100)
+        self.port = self.listener.getsockname()[1]
+        self.stopped = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self) -> None:
+        while not self.stopped:
+            for ready in select.select([self.listener, *self.pairs], [], [], 0.05)[0]:
+                if ready is self.listener:
+                    client, server = self.listener.accept()[0], socket.create_connection(self.target)
+                    self.pairs |= {client: server, server: client}
+                    self.clients.add(client)
+                elif ready in self.pairs:
+                    self.pass_on(ready)
+        for connection in (self.listener, *self.pairs):
+            connection.close()
+
+    def pass_on(self, source: socket.socket) -> None:
+        other = self.pairs[source]
+        try:
+            data = source.recv(65536)
+            if not data:
+                raise ConnectionError
+            client = source if source in self.clients else other
+            if source is client and client not in self.muted:
+                if self.write in data:
+                    self.wrote.add(client)
+                mark = self.marks.get(self.silent_from)
+                # Other transactions may commit before. Only the commit after the write counts.
+                if mark is not None and mark in data and (mark != b"COMMIT" or client in self.wrote):
+                    self.muted.add(client)
+                    self.silent += 1
+                    if self.silent_from == "answer to commit":
+                        other.sendall(data)
+            if client not in self.muted:
+                other.sendall(data)
+        except OSError:
+            for connection in (source, other):
+                connection.close()
+                self.pairs.pop(connection, None)
+                self.clients.discard(connection)
+                self.muted.discard(connection)
+                self.wrote.discard(connection)
+
+    def open_after(self, seconds: float) -> int:
+        deadline = time.monotonic() + seconds
+        while self.pairs and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return len(self.pairs)
+
+    def close(self) -> None:
+        self.stopped = True
+        self.thread.join(timeout=5)

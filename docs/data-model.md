@@ -2,8 +2,8 @@
 
 Status: **partly built**. The eight tables of [#2]
 ([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential` for webhook secrets
-([migration](../src/commerce_connector/migrations/0003_shop_credential.sql)) exist. The other tables and all mappers are
-planned. Platform links were checked on 2026-12-28.
+([migration](../src/commerce_connector/migrations/0003_shop_credential.sql)) exist. The worker ([#4]) writes them. The
+other tables and all mappers are planned. Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -61,10 +61,12 @@ erDiagram
         timestamptz received_at
         text status "pending, claimed, done or dead"
         int attempts
+        int waits "throttled without losing a try"
         timestamptz next_attempt_at
         timestamptz lease_until
         uuid claim_token
-        text error_class
+        text error_class "of the last failed try"
+        text outcome "only when done"
     }
     PRODUCT {
         uuid id PK
@@ -204,6 +206,24 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   they are replaced together with their order. When a row counts as gone:
   [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply).
 
+## What happened to an event
+
+`outcome` is set when an event is done ([#4]):
+
+| Outcome | Meaning |
+|---|---|
+| `applied` | the state was stored |
+| `applied_partly` | stored, but the list of children was not complete, so nothing was removed |
+| `older` | the copy already had a newer state; nothing changed |
+| `gone` | the resource was marked as gone |
+| `not_visible` | the read was empty and proves nothing; the row, if there is one, was kept |
+
+`error_class` says why an event waits for another try or is dead: `temporary`, `throttled`, `access`, `permanent`,
+`stale_read`, `overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
+`out_of_tries`. `next_attempt_at` of a closed event is the time when the worker closed it.
+
+`gone_at` is the start of the newest read that found the row gone, not the time of the delete in the shop.
+
 ## How the platforms map
 
 | Common | Shopify | WooCommerce |
@@ -249,6 +269,7 @@ the connector cannot prove it.
 
 [#2]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2
 [#3]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3
+[#4]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4
 [#5]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5
 [#6]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6
 [#7]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7

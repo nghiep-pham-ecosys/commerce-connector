@@ -3,7 +3,8 @@
 - **Status:** Accepted. Issue [#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2) built the first
   tables, the roles, the migration runner and three of the four router functions. Issue
   [#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3) built the intake process and
-  the encryption of section 5, without the rotation job. Everything else is planned.
+  the encryption of section 5, without the rotation job. Issue
+  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4) built the worker. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform and tool page linked here

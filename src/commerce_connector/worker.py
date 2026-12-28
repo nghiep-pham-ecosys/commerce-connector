@@ -1,0 +1,413 @@
+"""The event worker: claim, read, apply (ADR 0002, section 3).
+
+One process works on one event at a time. Start more processes for more speed; the claim keeps them
+apart. Payloads, titles, prices and the texts of errors are never logged: only ids, topics, counts and
+the classes of errors.
+"""
+
+import logging
+import os
+import random
+import re
+import signal
+import sys
+import time
+import traceback
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from uuid import UUID
+
+import psycopg
+
+from commerce_connector import db, model
+from commerce_connector.reader import (
+    AccessError,
+    PermanentError,
+    Reader,
+    ReadRequest,
+    Resource,
+    State,
+    Stock,
+    TemporaryError,
+    ThrottledError,
+)
+
+# The first part of a topic. Shopify writes "orders/delete", WooCommerce "order.deleted".
+RESOURCES = {
+    "orders": Resource.ORDER,
+    "order": Resource.ORDER,
+    "products": Resource.PRODUCT,
+    "product": Resource.PRODUCT,
+    "inventory_levels": Resource.STOCK,
+}
+DELETE_ACTIONS = {"delete", "deleted", "disconnect"}
+PACKAGE = os.path.dirname(os.path.abspath(__file__)) + os.sep
+CLASS_NAME = re.compile(r"[A-Za-z0-9_]{1,64}", re.ASCII)
+
+logger = logging.getLogger("commerce_connector.worker")
+
+
+@dataclass(frozen=True)
+class Settings:
+    """Starting values, not measured results. Times are in seconds."""
+
+    lease: float = 120
+    read_timeout: float = 30  # for the whole read; the reader must keep it
+    database_deadline: float = 10  # for each connection, from connecting to the commit
+    connect_timeout: int = 5
+    max_attempts: int = 8
+    backoff_base: float = 10
+    backoff_cap: float = 15 * 60
+    throttle_cap: float = 60 * 60
+    free_waits: int = 50  # so often a throttled event gets its try back
+    poll: float = 1  # the pause when nothing is due, on average
+    outage_cap: float = 30  # the longest pause while the database is away
+
+    def __post_init__(self) -> None:
+        if min(self.read_timeout, self.database_deadline, self.connect_timeout, self.poll, self.backoff_base) <= 0:
+            raise ValueError("every time must be above zero")
+        if self.max_attempts < 1 or self.free_waits < 0:
+            raise ValueError("max_attempts must be at least 1, free_waits at least 0")
+        if self.connect_timeout > self.database_deadline:
+            raise ValueError("connect_timeout must not be longer than database_deadline")
+        # The lease starts with the claim. A healthy worker must be able to finish inside it.
+        if self.lease <= self.database_deadline + self.read_timeout + self.database_deadline:
+            raise ValueError("the lease must be longer than claim deadline + read_timeout + apply deadline")
+
+
+class LeaseLost(Exception):
+    """The event is no longer ours. The transaction is rolled back, with all changes to the model."""
+
+
+@dataclass(frozen=True)
+class Claim:
+    event_id: UUID
+    token: UUID
+    topic: str
+    attempts: int
+    waits: int
+    source_updated_at: datetime | None
+    read: model.Read
+
+
+@dataclass(frozen=True)
+class Ending:
+    """How a worker lets go of an event."""
+
+    status: str
+    outcome: str | None = None
+    error_class: str | None = None
+    delay: float = 0
+    try_back: bool = False
+    waited: bool = False
+
+
+def parse_topic(topic: str) -> tuple[Resource | None, bool]:
+    """The resource (None if the topic is unknown), and if the event says that it was deleted."""
+    name, _, action = topic.replace("/", ".").partition(".")
+    return RESOURCES.get(name), action in DELETE_ACTIONS
+
+
+def is_stale(claim: Claim, state: State | None) -> bool:
+    """Did the platform answer with an older state than the event had?"""
+    if state is None or claim.source_updated_at is None:
+        return False
+    if isinstance(state, Stock):
+        # The event was about one location. If that level is no longer listed, there is nothing to compare.
+        times = [
+            level.source_updated_at
+            for level in state.levels
+            if level.source_location_id == claim.read.source_location_id
+        ]
+        source_time = times[0] if times else None
+    else:
+        source_time = state.source_updated_at
+    # Whole seconds: the two APIs of a platform may not send the same number of digits.
+    return source_time is not None and source_time < claim.source_updated_at.replace(microsecond=0)
+
+
+class Worker:
+    def __init__(self, reader: Reader, settings: Settings | None = None, dbname: str | None = None) -> None:
+        self.reader = reader
+        self.settings = settings or Settings()
+        self.dbname = dbname
+        self.stopping = False
+
+    def run(self) -> None:
+        """Work until `stopping` is set. The event in hand is finished first."""
+        failures = 0
+        while not self.stopping:
+            try:
+                worked = self.step()
+                failures = 0
+            except psycopg.Error as error:
+                # The database is away or silent. An event in hand comes back when its lease ends.
+                failures += 1
+                logger.error("database error %s (%s), trying again", type(error).__name__, error.sqlstate)
+                longest = min(self.settings.outage_cap, 2.0 ** min(failures, 10))
+                self._pause(random.uniform(longest / 2, longest))
+                continue
+            if not worked:
+                # This does not mean that the queue is empty: one claim closes a limited number of dead
+                # events. So the only answer is to ask again soon.
+                self._pause(self.settings.poll * random.uniform(0.5, 1.5))
+
+    def step(self) -> bool:
+        """Work on one event. False means that the claim gave none."""
+        claim = self.claim()
+        if claim is None:
+            return False
+        try:
+            try:
+                state = self.read(claim)
+                ending = self.apply(claim, state)
+            except LeaseLost:
+                raise
+            except Exception as error:
+                ending = self.fail(claim, error)
+        except LeaseLost:
+            logger.warning(
+                "event %s of shop %s: the claim is no longer valid, this result was dropped",
+                claim.event_id,
+                claim.read.shop_id,
+            )
+            return True
+        result = ending.outcome or ending.error_class
+        level = logging.ERROR if ending.status == "dead" else logging.WARNING if ending.error_class else logging.INFO
+        logger.log(
+            level,
+            "event %s of shop %s: %s, try %s: %s, %s",
+            claim.event_id,
+            claim.read.shop_id,
+            claim.topic,
+            claim.attempts,
+            ending.status,
+            result,
+        )
+        return True
+
+    def claim(self) -> Claim | None:
+        """Take one event. When this returns, the claim is committed and no connection is open."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "select event_id, tenant_id, shop_id, claim_token from claim_event(%s, %s)",
+                (timedelta(seconds=self.settings.lease), self.settings.max_attempts),
+            ).fetchone()
+            if row is None:
+                return None
+            event_id, tenant_id, shop_id, token = row
+            with db.tenant_transaction(conn, tenant_id):
+                # The clock is read here, before the platform is asked.
+                event = conn.execute(
+                    """
+                    select e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id, e.source_location_id,
+                           s.platform, clock_timestamp()
+                    from raw_event e join shop s on s.tenant_id = e.tenant_id and s.id = e.shop_id
+                    where e.id = %s
+                    """,
+                    (event_id,),
+                ).fetchone()
+        topic, attempts, waits, source_updated_at, source_id, location_id, platform, fetched_at = event
+        resource, after_delete = parse_topic(topic)
+        read = model.Read(tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, fetched_at)
+        return Claim(event_id, token, topic, attempts, waits, source_updated_at, read)
+
+    def read(self, claim: Claim) -> State | None:
+        read = claim.read
+        if read.resource is None:
+            # Stored by another version of the intake. It must not stop the worker.
+            raise PermanentError
+        request = ReadRequest(read.tenant_id, read.shop_id, read.platform, read.resource, read.source_id)
+        started = time.monotonic()
+        try:
+            return self.reader.read(request, self.settings.read_timeout)
+        finally:
+            seconds = time.monotonic() - started
+            if seconds > self.settings.read_timeout:
+                logger.warning(
+                    "event %s of shop %s: the read took %.0f s, longer than allowed",
+                    claim.event_id,
+                    read.shop_id,
+                    seconds,
+                )
+
+    def apply(self, claim: Claim, state: State | None) -> Ending:
+        """Write the model and close the event in one transaction."""
+        read = claim.read
+        with self._connect() as conn, db.tenant_transaction(conn, read.tenant_id):
+            status, window = self._shop(conn, read)
+            if status != "active":
+                # Somebody paused the shop during the read, perhaps because its address is wrong. So this
+                # answer is not used. The event waits and is read again later.
+                ending = self._wait_for_shop()
+            else:
+                others = self._others_reading(conn, claim)
+                outcome = model.store(conn, read, state, others_reading=others, order_window_days=window)
+                # A stale state is still a real one, so it stays stored if it is newer than the copy. But the
+                # event is not done.
+                ending = self._retry(claim, "stale_read") if is_stale(claim, state) else Ending("done", outcome)
+            self._let_go(conn, claim, ending)
+        return ending
+
+    def fail(self, claim: Claim, error: Exception) -> Ending:
+        """Record that the read or the apply failed. The text of the error is not used: it can hold data."""
+        read = claim.read
+        ending = self._ending_after(claim, error)
+        with self._connect() as conn, db.tenant_transaction(conn, read.tenant_id):
+            if isinstance(error, AccessError):
+                # The claim skips the shop from now on. A shop that was paused by hand stays paused.
+                conn.execute(
+                    """
+                    update shop set status = 'authorize_again'
+                    where tenant_id = %s and id = %s and status = 'active'
+                    """,
+                    (read.tenant_id, read.shop_id),
+                )
+            elif self._shop(conn, read)[0] != "active":
+                ending = self._wait_for_shop()
+            self._let_go(conn, claim, ending)
+        if isinstance(error, AccessError):
+            logger.error("shop %s: access refused, the shop must be authorised again", read.shop_id)
+        return ending
+
+    def _ending_after(self, claim: Claim, error: Exception) -> Ending:
+        if isinstance(error, AccessError):
+            return Ending("pending", error_class=error.kind, try_back=True)
+        if isinstance(error, PermanentError):
+            return Ending("dead", error_class=error.kind)
+        if isinstance(error, ThrottledError):
+            wait = min(error.wait_seconds, self.settings.throttle_cap)
+            # Never earlier than asked, and not all events at the same moment.
+            wait += random.uniform(0, max(1.0, wait / 4))
+            if claim.waits < self.settings.free_waits:
+                return Ending("pending", error_class=error.kind, delay=wait, try_back=True, waited=True)
+            return self._retry(claim, error.kind, at_least=wait)
+        if isinstance(error, TemporaryError):
+            return self._retry(claim, error.kind)
+        if isinstance(error, model.OverlapError):
+            return self._retry(claim, "overlapping_read")
+        name = type(error).__name__
+        name = name if CLASS_NAME.fullmatch(name) else "Exception"
+        # The last place in this package says more than a line inside the database driver.
+        places = traceback.extract_tb(error.__traceback__)
+        place = next((frame for frame in reversed(places) if frame.filename.startswith(PACKAGE)), places[-1])
+        logger.error(
+            "event %s of shop %s: unexpected %s at %s:%s",
+            claim.event_id,
+            claim.read.shop_id,
+            name,
+            os.path.basename(place.filename),
+            place.lineno,
+        )
+        return self._retry(claim, f"unexpected:{name}")
+
+    def _retry(self, claim: Claim, error_class: str, at_least: float = 0) -> Ending:
+        if claim.attempts >= self.settings.max_attempts:
+            return Ending("dead", error_class=error_class)
+        longest = min(self.settings.backoff_cap, self.settings.backoff_base * 2.0 ** min(claim.attempts - 1, 30))
+        return Ending("pending", error_class=error_class, delay=max(at_least, random.uniform(0, longest)))
+
+    @staticmethod
+    def _wait_for_shop() -> Ending:
+        return Ending("pending", error_class="shop_not_active", try_back=True)
+
+    @staticmethod
+    def _shop(conn: psycopg.Connection, read: model.Read) -> tuple[str, int | None]:
+        return conn.execute(
+            "select status, order_window_days from shop where tenant_id = %s and id = %s",
+            (read.tenant_id, read.shop_id),
+        ).fetchone()
+
+    @staticmethod
+    def _others_reading(conn: psycopg.Connection, claim: Claim) -> bool:
+        rows = conn.execute(
+            """
+            select topic from raw_event
+            where tenant_id = %s and shop_id = %s and source_id = %s and status = 'claimed' and id <> %s
+            """,
+            (claim.read.tenant_id, claim.read.shop_id, claim.read.source_id, claim.event_id),
+        ).fetchall()
+        return any(parse_topic(topic)[0] is claim.read.resource for (topic,) in rows)
+
+    @staticmethod
+    def _let_go(conn: psycopg.Connection, claim: Claim, ending: Ending) -> None:
+        """The only place where a worker changes the status of an event."""
+        changed = conn.execute(
+            """
+            update raw_event
+            set status = %s, outcome = %s, error_class = %s, lease_until = null, claim_token = null,
+                attempts = attempts - %s, waits = waits + %s,
+                next_attempt_at = clock_timestamp() + make_interval(secs => %s)
+            where tenant_id = %s and id = %s and status = 'claimed' and claim_token = %s
+            """,
+            (
+                ending.status,
+                ending.outcome,
+                ending.error_class,
+                int(ending.try_back),
+                int(ending.waited),
+                ending.delay,
+                claim.read.tenant_id,
+                claim.event_id,
+                claim.token,
+            ),
+        ).rowcount
+        if changed != 1:
+            raise LeaseLost
+
+    def _connect(self) -> psycopg.Connection:
+        seconds = self.settings.database_deadline
+        conn = db.connect(
+            db.APP_ROLE,
+            self.dbname,
+            connect_timeout=self.settings.connect_timeout,
+            statement_timeout_ms=int(seconds * 1000),
+            deadline_seconds=seconds,
+        )
+        try:
+            # If this process freezes inside a transaction, the server ends it and frees the locks.
+            conn.execute(
+                "select set_config('idle_in_transaction_session_timeout', %s, false)", (str(int(seconds * 1000)),)
+            )
+        except BaseException:
+            conn.close()
+            raise
+        return conn
+
+    def _pause(self, seconds: float) -> None:
+        # Short sleeps and a plain flag. A signal handler that sets a threading.Event can block for ever
+        # if the main thread is inside wait() at that moment.
+        end = time.monotonic() + seconds
+        while not self.stopping and (left := end - time.monotonic()) > 0:
+            time.sleep(min(left, 0.1))
+
+
+def main(reader: Reader | None = None) -> None:
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    if reader is None:
+        # Claiming without a reader would only use up the tries of real events.
+        sys.exit(
+            "The worker cannot start: there is no client for a platform yet (issue #6). "
+            "No event was claimed, and stored events wait."
+        )
+    try:
+        # Read here only to find a mistake now and not in the loop.
+        db.host(), db.port(), db.database_name(), db.password(db.APP_ROLE)
+    except db.SettingsError as error:
+        sys.exit(f"The worker cannot start: {error}")
+    worker = Worker(reader)
+
+    def stop(signum: int, frame: object) -> None:
+        worker.stopping = True
+        # A second signal ends the process at once. That is safe: the event comes back after its lease.
+        signal.signal(signum, signal.SIG_DFL)
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    logger.info("started")
+    worker.run()
+    logger.info("stopped")
+
+
+if __name__ == "__main__":
+    main()

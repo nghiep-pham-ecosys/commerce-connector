@@ -14,7 +14,6 @@ import http.client
 import logging
 import os
 import secrets
-import select
 import socket
 import subprocess
 import sys
@@ -30,7 +29,7 @@ from cryptography.fernet import Fernet
 
 from commerce_connector import credentials, db, intake
 from commerce_connector.secret_box import KEYS_VARIABLE, Secret, SecretBox
-from support import MigratedDatabaseTest
+from support import MigratedDatabaseTest, SilentProxy
 
 # Spaces and an escape that a JSON library would not write again: only the raw bytes fit the signature.
 PERSONAL = ("Example Buyer", "buyer@example.com", "1 Example Street", "555-0100", "leave it at the door")
@@ -563,7 +562,7 @@ class SilentDatabaseTest(IntakeTest):
 
     def setUp(self) -> None:
         super().setUp()
-        self.proxy = SilentProxy()
+        self.proxy = SilentProxy(query=b"find_shop", write=b"insert into raw_event")
         self.addCleanup(self.proxy.close)
         patch = mock.patch.dict(os.environ, {"CONNECTOR_DB_PORT": str(self.proxy.port)})
         patch.start()
@@ -631,76 +630,6 @@ class SilentDatabaseTest(IntakeTest):
         self.assertEqual(self.proxy.open_after(seconds=2), 0)
         # The proxy uses one thread, which was there before.
         self.assertEqual(threading.active_count(), before)
-
-
-class SilentProxy:
-    """A TCP proxy in front of Postgres that can stop to pass data on without closing a connection."""
-
-    # What the client sends when a case begins. Without TLS, SQL is readable on the wire.
-    MARKS = {"connect": b"", "query": b"find_shop", "commit": b"COMMIT", "answer to commit": b"COMMIT"}
-
-    def __init__(self) -> None:
-        self.target = (db.host(), db.port())
-        self.silent_from = "never"
-        self.silent = 0  # how many connections went silent so far
-        self.pairs: dict[socket.socket, socket.socket] = {}
-        self.clients: set[socket.socket] = set()
-        self.muted: set[socket.socket] = set()
-        self.wrote: set[socket.socket] = set()
-        self.listener = socket.create_server(("127.0.0.1", 0), backlog=100)
-        self.port = self.listener.getsockname()[1]
-        self.stopped = False
-        self.thread = threading.Thread(target=self.run, daemon=True)
-        self.thread.start()
-
-    def run(self) -> None:
-        while not self.stopped:
-            for ready in select.select([self.listener, *self.pairs], [], [], 0.05)[0]:
-                if ready is self.listener:
-                    client, server = self.listener.accept()[0], socket.create_connection(self.target)
-                    self.pairs |= {client: server, server: client}
-                    self.clients.add(client)
-                elif ready in self.pairs:
-                    self.pass_on(ready)
-        for connection in (self.listener, *self.pairs):
-            connection.close()
-
-    def pass_on(self, source: socket.socket) -> None:
-        other = self.pairs[source]
-        try:
-            data = source.recv(65536)
-            if not data:
-                raise ConnectionError
-            client = source if source in self.clients else other
-            if source is client and client not in self.muted:
-                if b"insert into raw_event" in data:
-                    self.wrote.add(client)
-                mark = self.MARKS.get(self.silent_from)
-                # WooCommerce also commits after it has read the secrets. Only the commit of the event counts.
-                if mark is not None and mark in data and (mark != b"COMMIT" or client in self.wrote):
-                    self.muted.add(client)
-                    self.silent += 1
-                    if self.silent_from == "answer to commit":
-                        other.sendall(data)
-            if client not in self.muted:
-                other.sendall(data)
-        except OSError:
-            for connection in (source, other):
-                connection.close()
-                self.pairs.pop(connection, None)
-                self.clients.discard(connection)
-                self.muted.discard(connection)
-                self.wrote.discard(connection)
-
-    def open_after(self, seconds: float) -> int:
-        deadline = time.monotonic() + seconds
-        while self.pairs and time.monotonic() < deadline:
-            time.sleep(0.02)
-        return len(self.pairs)
-
-    def close(self) -> None:
-        self.stopped = True
-        self.thread.join(timeout=5)
 
 
 class SlowSenderTest(IntakeTest):
