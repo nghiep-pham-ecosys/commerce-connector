@@ -33,6 +33,7 @@ TENANT_TABLES = (
     "rate_budget",
     "rate_reservation",
     "query_cost",
+    "request_pace",
 )
 
 
@@ -211,6 +212,13 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             (tenant_id, shop_id),
         )[0][0]
 
+    def add_pace(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            "insert into request_pace (tenant_id, shop_id, next_at) values (%s, %s, now()) returning id",
+            (tenant_id, shop_id),
+        )[0][0]
+
     def add_everything(self, name: str) -> dict[str, UUID]:
         """One tenant with one row in every table. Returns the ids by table name."""
         tenant = self.add_tenant(name)
@@ -230,6 +238,7 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             "rate_budget": self.add_budget(tenant, shop),
             "rate_reservation": self.add_reservation(tenant, shop),
             "query_cost": self.add_query_cost(tenant, shop),
+            "request_pace": self.add_pace(tenant, shop),
         }
 
 

@@ -387,7 +387,7 @@ def _examine(answer: Answer) -> _Outcome:
         return _Outcome(_Kind.PLATFORM if later else _Kind.OURS, Report(), reason=reason)
     try:
         content = json.loads(answer.body, parse_float=Decimal)
-    except (ValueError, RecursionError):
+    except (ValueError, ArithmeticError, RecursionError):  # ArithmeticError: a number too large for Decimal
         content = None
     if not isinstance(content, dict):
         return _Outcome(_Kind.PLATFORM, Report(), reason="the answer is not a JSON object")

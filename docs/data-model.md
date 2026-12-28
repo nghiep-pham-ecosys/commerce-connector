@@ -5,9 +5,9 @@ Status: **partly built**. The eight tables of [#2]
 ([migration](../src/commerce_connector/migrations/0003_shop_credential.sql), kinds for tokens in
 [0005](../src/commerce_connector/migrations/0005_shop_tokens.sql)) exist. The worker ([#4]) and the token provider
 ([#5]) write them. The three tables of the cost budget
-([migration](../src/commerce_connector/migrations/0006_rate_budget.sql)) belong to the Shopify client ([#6]). The mappers
-of both platforms exist ([#7]); the client for WooCommerce comes with [#16]. The other tables are planned. Platform
-links were checked on 2026-12-28.
+([migration](../src/commerce_connector/migrations/0006_rate_budget.sql)) belong to the Shopify client ([#6]), and
+`request_pace` ([module](../src/commerce_connector/request_pace.py)) to the WooCommerce client ([#16]). The mappers of
+both platforms exist ([#7]). The other tables are planned. Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -28,6 +28,7 @@ erDiagram
     SHOP ||--o| RATE_BUDGET : limits
     RATE_BUDGET ||--o{ RATE_RESERVATION : "holds back"
     SHOP ||--o{ QUERY_COST : charges
+    SHOP ||--o| REQUEST_PACE : "slows down"
     SHOP ||--o{ RECONCILIATION_RUN : checks
     RECONCILIATION_RUN ||--o{ RECONCILIATION_FINDING : reports
 
@@ -185,6 +186,12 @@ erDiagram
         text query_key "name and hash of the query"
         numeric requested "as the platform reported it"
     }
+    REQUEST_PACE {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK "one row per shop"
+        timestamptz next_at "no request before this time"
+    }
     RECONCILIATION_RUN {
         uuid id PK
         uuid tenant_id FK
@@ -213,6 +220,7 @@ erDiagram
 | tenant, shop, raw_event, product, variant, shop_order, order_line, inventory_level | [#2] |
 | shop_credential | [#3] for webhook secrets, [#5] for tokens and keys |
 | rate_budget, rate_reservation, query_cost | [#6]; how they work: [ADR 0003](adr/0003-shopify-cost-budget.md) |
+| request_pace | [#16]; how it works: [ADR 0004](adr/0004-woocommerce-client.md#4-one-pace-for-each-shop) |
 | sync_cursor, reconciliation_run, reconciliation_finding | [#8] |
 
 The table for orders is called `shop_order`, because `order` is a reserved word in SQL.
@@ -233,8 +241,8 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   ([ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
 - **UTC.** All times are `timestamptz`. The WooCommerce mapper reads the GMT fields.
 - **Money.** `numeric` with a currency next to it, `Decimal` in Python, never a float. WooCommerce sends money as
-  [text with two decimals](https://developer.woocommerce.com/docs/apis/rest-api/). The `dp` parameter changes that, so the
-  client must ask for enough decimals. Amounts are in the shop currency, and the connector does not round them.
+  [text with two decimals](https://developer.woocommerce.com/docs/apis/rest-api/). The `dp` parameter changes that, and the
+  client asks for six. Amounts are in the shop currency, and the connector does not round them.
 - **Status.** The common value comes from a short list. The platform's own value stays in `source_status`. A value that
   is not on the list becomes `unknown` and is reported. It is not guessed. The lists are in
   [`statuses.py`](../src/commerce_connector/statuses.py); the database does not check them.
@@ -268,8 +276,8 @@ no row can be renamed to another kind without encrypting it again. `access_grant
 | `not_visible` | the read was empty and proves nothing; the row, if there is one, was kept |
 
 `error_class` says why an event waits for another try or is dead: `temporary`, `throttled`, `access`, `setup`, `permanent`,
-`no_reader` (this version cannot read the platform; the event waits and loses no try), `stale_read`, `partial_read`,
-`overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
+`no_reader` (this worker cannot read the platform, or its settings are missing; the event waits and loses no
+try), `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
 `out_of_tries`. `next_attempt_at` of a closed event is the time when the worker closed it.
 
 `gone_at` is the start of the newest read that found the row gone, not the time of the delete in the shop.
@@ -283,7 +291,7 @@ no row can be renamed to another kind without encrypting it again. `access_grant
 | product and variant | product with its variants | variable product with its variations; a simple product becomes one product with one variant |
 | stock | one level per inventory item and location | one quantity, stored under the location `default` |
 | order status | payment and fulfilment status, combined; the source value is for example `PAID/UNFULFILLED` | one status |
-| removed resource | delete topic, then an empty read | delete topic, then status `trash` or a 404 |
+| removed resource | delete topic, then an empty read | delete topic, then status `trash`, or a 404 that [a second answer confirms](adr/0004-woocommerce-client.md#1-does-not-exist-needs-two-answers) |
 
 Order lines and stock levels have **no foreign key to a variant**. An order can arrive before its product, and a
 product can be deleted while its orders stay. They are matched by source id when both exist.

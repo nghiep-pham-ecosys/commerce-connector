@@ -105,7 +105,9 @@ class TokenTest(MigratedDatabaseTest):
         where = (str(self.fake.port), self.fake.authority, str(self.acme), str(shop))
         return self.start_script("token_process.py", mode, *where, key=key)
 
-    def start_script(self, script: str, *arguments: str, key: Secret | None = None) -> subprocess.Popen:
+    def start_script(
+        self, script: str, *arguments: str, key: Secret | None = None, shopify: bool = True
+    ) -> subprocess.Popen:
         """A real process. It waits for a line on its input."""
         process = subprocess.Popen(
             [sys.executable, str(Path(__file__).parent / script), *arguments],
@@ -117,8 +119,8 @@ class TokenTest(MigratedDatabaseTest):
             | {
                 "CONNECTOR_DB_NAME": self.dbname,
                 KEYS_VARIABLE: (key or self.key).reveal(),
-                CLIENT_ID_VARIABLE: self.fake.app.client_id,
-                SHOPIFY_SECRET_VARIABLE: self.fake.app.secrets[0].reveal(),
+                CLIENT_ID_VARIABLE: self.fake.app.client_id if shopify else "",
+                SHOPIFY_SECRET_VARIABLE: self.fake.app.secrets[0].reveal() if shopify else "",
             },
         )
 
