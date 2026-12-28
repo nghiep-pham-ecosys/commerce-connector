@@ -5,7 +5,7 @@ Two ways to read:
     client.read(request, timeout)       one resource with all its children, or None if it does not exist
     client.listing(tenant, shop, ...)   an iterator over pages, for the comparison of a whole shop
 
-Both return the data as Shopify sent it (`Record`). The mappers of issue #7 make the common model from it.
+Both return the data as Shopify sent it (`Record`). `shopify_mapper` makes the common model from it.
 
 Rules, read on 2026-12-28:
 https://shopify.dev/docs/api/usage/response-codes (a throttle and a refused access come as HTTP 200)

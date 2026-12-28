@@ -13,16 +13,18 @@ import signal
 import sys
 import time
 import traceback
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from uuid import UUID
 
 import psycopg
 
-from commerce_connector import db, model
+from commerce_connector import db, model, readers, statuses
 from commerce_connector.reader import (
     AccessError,
+    NoReaderError,
     PermanentError,
+    Product,
     Reader,
     ReadRequest,
     Resource,
@@ -31,6 +33,7 @@ from commerce_connector.reader import (
     TemporaryError,
     ThrottledError,
 )
+from commerce_connector.secret_box import SecretBoxError
 
 # The first part of a topic. Shopify writes "orders/delete", WooCommerce "order.deleted".
 RESOURCES = {
@@ -43,6 +46,8 @@ RESOURCES = {
 DELETE_ACTIONS = {"delete", "deleted", "disconnect"}
 PACKAGE = os.path.dirname(os.path.abspath(__file__)) + os.sep
 CLASS_NAME = re.compile(r"[A-Za-z0-9_]{1,64}", re.ASCII)
+# A plugin can add a status to a shop. Anything that does not look like one stays out of the log.
+STATUS_IN_LOG = re.compile(r"[A-Za-z0-9_/-]{1,100}", re.ASCII)
 
 logger = logging.getLogger("commerce_connector.worker")
 
@@ -89,6 +94,7 @@ class Claim:
     waits: int
     source_updated_at: datetime | None
     authorization_number: int  # of the shop, before the read
+    parent_id: str | None  # WooCommerce: the event names a stored variation, and this is its product
     read: model.Read
 
 
@@ -122,10 +128,24 @@ def is_stale(claim: Claim, state: State | None) -> bool:
             if level.source_location_id == claim.read.source_location_id
         ]
         source_time = times[0] if times else None
+    elif claim.read.variation_id is not None:
+        # The event was about one variation. The time of its parent does not have to move with it.
+        times = [
+            variant.source_updated_at for variant in state.variants if variant.source_id == claim.read.variation_id
+        ]
+        source_time = times[0] if times else None
     else:
         source_time = state.source_updated_at
     # Whole seconds: the two APIs of a platform may not send the same number of digits.
     return source_time is not None and source_time < claim.source_updated_at.replace(microsecond=0)
+
+
+def for_parent(claim: Claim, state: State | None) -> Claim:
+    """An event with the id of a WooCommerce variation is applied to its parent product (docs/data-model.md)."""
+    read = claim.read
+    if read.platform != "woocommerce" or not isinstance(state, Product) or state.source_id == read.source_id:
+        return claim
+    return replace(claim, read=replace(read, source_id=state.source_id, variation_id=read.source_id))
 
 
 def misses_location(claim: Claim, state: State | None) -> bool:
@@ -171,7 +191,8 @@ class Worker:
         try:
             try:
                 state = self.read(claim)
-                ending = self.apply(claim, state)
+                self._report_unknown_status(claim, state)
+                ending = self.apply(for_parent(claim, state), state)
             except LeaseLost:
                 raise
             except Exception as error:
@@ -218,19 +239,29 @@ class Worker:
                     where s.tenant_id = e.tenant_id and s.id = e.shop_id
                       and e.tenant_id = %s and e.id = %s and e.status = 'claimed' and e.claim_token = %s
                     returning e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id,
-                              e.source_location_id, s.platform, s.authorization_number, e.read_number, clock_timestamp()
+                              e.source_location_id, s.platform, s.authorization_number,
+                              (select p.source_id from variant v
+                               join product p on p.tenant_id = v.tenant_id and p.shop_id = v.shop_id
+                                 and p.id = v.product_id
+                               where v.tenant_id = e.tenant_id and v.shop_id = e.shop_id
+                                 and v.source_id = e.source_id and p.source_id <> e.source_id),
+                              e.read_number, clock_timestamp()
                     """,
                     (tenant_id, event_id, token),
                 ).fetchone()
         if event is None:
             return None  # the lease ended before we could start
         topic, attempts, waits, source_updated_at, source_id, location_id, *shop, number, fetched_at = event
-        platform, authorization_number = shop
+        platform, authorization_number, parent_id = shop
         resource, after_delete = parse_topic(topic)
+        if platform != "woocommerce" or resource is not Resource.PRODUCT:
+            parent_id = None  # only there do variations send events, and only there do both share one kind of id
         read = model.Read(
             tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, number, fetched_at
         )
-        return Claim(event_id, token, topic, attempts, waits, source_updated_at, authorization_number, read)
+        return Claim(
+            event_id, token, topic, attempts, waits, source_updated_at, authorization_number, parent_id, read
+        )
 
     def read(self, claim: Claim) -> State | None:
         read = claim.read
@@ -242,7 +273,15 @@ class Worker:
         )
         started = time.monotonic()
         try:
-            return self.reader.read(request, self.settings.read_timeout)
+            state = self.reader.read(request, self.settings.read_timeout)
+            if state is None and claim.parent_id is not None:
+                # The variation was deleted. The list of its parent says what is left. If the parent is gone too,
+                # its own delete event proves that.
+                left = self.settings.read_timeout - (time.monotonic() - started)
+                if left <= 0:
+                    raise TemporaryError("no time is left to read the parent product")
+                state = self.reader.read(replace(request, source_id=claim.parent_id), left)
+            return state
         finally:
             seconds = time.monotonic() - started
             if seconds > self.settings.read_timeout:
@@ -312,6 +351,10 @@ class Worker:
             return Ending("pending", error_class=error.kind, try_back=True)
         if isinstance(error, PermanentError):
             return Ending("dead", error_class=error.kind)
+        if isinstance(error, NoReaderError):
+            # Another version of the worker can read it. Until then a try would only be lost.
+            wait = self.settings.backoff_cap * random.uniform(0.5, 1)
+            return Ending("pending", error_class=error.kind, delay=wait, try_back=True)
         if isinstance(error, ThrottledError):
             wait = min(error.wait_seconds, self.settings.throttle_cap)
             # Never earlier than asked, and not all events at the same moment.
@@ -343,6 +386,19 @@ class Worker:
             return Ending("dead", error_class=error_class)
         longest = min(self.settings.backoff_cap, self.settings.backoff_base * 2.0 ** min(claim.attempts - 1, 30))
         return Ending("pending", error_class=error_class, delay=max(at_least, random.uniform(0, longest)))
+
+    @staticmethod
+    def _report_unknown_status(claim: Claim, state: State | None) -> None:
+        if state is None or isinstance(state, Stock) or state.status != statuses.UNKNOWN:
+            return
+        shown = state.source_status if STATUS_IN_LOG.fullmatch(state.source_status) else "(not shown)"
+        logger.warning(
+            "shop %s: %s %s has the status %s, which is not in our list; it is stored as unknown",
+            claim.read.shop_id,
+            claim.read.resource,
+            state.source_id,
+            shown,
+        )
 
     @staticmethod
     def _wait_for_shop() -> Ending:
@@ -441,16 +497,12 @@ class Worker:
 
 def main(reader: Reader | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    if reader is None:
-        # Claiming without a reader would only use up the tries of real events.
-        sys.exit(
-            "The worker cannot start: there is no mapper for a platform yet (issue #7). "
-            "No event was claimed, and stored events wait."
-        )
     try:
         # Read here only to find a mistake now and not in the loop.
         db.host(), db.port(), db.database_name(), db.password(db.APP_ROLE)
-    except db.SettingsError as error:
+        # Without its settings no event could be read, and claiming would only use up the tries.
+        reader = reader or readers.from_environment()
+    except (db.SettingsError, SecretBoxError) as error:
         sys.exit(f"The worker cannot start: {error}")
     worker = Worker(reader)
 

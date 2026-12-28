@@ -4,8 +4,9 @@
   and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4),
   [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), and the Shopify client of section 5
-  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The worker has only a fake reader until the mappers of
-  [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) exist. Everything else is planned.
+  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The mappers of
+  [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) are built too, so the worker processes the
+  events of Shopify shops. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -234,7 +235,7 @@ reason.
 **Retries.** `attempts` goes up at claim time, so an event that kills the process also runs out of tries. After the last
 of 20 tries the event moves to the dead-letter list, which is a status in the same table, with an error class
 and no payload. If the last try ended in a crash, the claim step moves it there. The next claim of any worker then logs
-how many events of which shop ended that way; the function `take_unlogged_dead` returns each one once. The reader knows four kinds of errors:
+how many events of which shop ended that way; the function `take_unlogged_dead` returns each one once. The reader knows these kinds of errors:
 
 | What happened | Answer |
 |---|---|
@@ -242,7 +243,8 @@ how many events of which shop ended that way; the function `take_unlogged_dead` 
 | throttled, with a wait | waits as long as asked, plus up to a quarter as jitter. A wait above 1 h is cut to 1 h. The try is given back 50 times and counted in `waits`. After that each throttle uses up a try, so the event cannot go round for ever |
 | access refused | the shop becomes `authorize_again`, so all its events wait. The try is given back. A shop paused by hand stays `paused`. If the shop was authorised again since the claim, its status stays as it is (see below) |
 | our own setup is at fault, for example a wrong client secret | like temporary, with the class `setup`. It never stops a shop |
-| permanent | dead at once, because another try changes nothing |
+| permanent, also an answer that the mapper cannot read | dead at once, because another try changes nothing |
+| no client for this platform in this version | waits 30 to 60 minutes. The try is given back |
 | any other exception, in the reader or in the apply | like temporary, with the class name of the exception, never its text |
 | the shop is not active when the read ends | nothing is written, the try is given back. Somebody may have paused it because its address is wrong |
 

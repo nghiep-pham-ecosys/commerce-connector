@@ -52,6 +52,7 @@ class Read:
     after_delete: bool  # the event said that the resource was deleted
     read_number: int  # from read_number_seq, taken and committed before the read started; decides the order
     fetched_at: datetime  # the clock at that moment, for people and for the visible window; it can step back
+    variation_id: str | None = None  # the event named this variation; source_id is then its parent product
 
 
 def store(
@@ -101,6 +102,8 @@ def knows_change(conn: psycopg.Connection, read: Read, moment: datetime) -> bool
 
 def _row_of(read: Read) -> tuple[str, str, tuple]:
     """The row that an event names: the table, the condition and its values."""
+    if read.variation_id is not None:
+        return "variant", "source_id = %s", (read.tenant_id, read.shop_id, read.variation_id)
     key = (read.tenant_id, read.shop_id, read.source_id)
     if read.resource is Resource.STOCK:
         return "inventory_level", "source_item_id = %s and source_location_id = %s", (*key, read.source_location_id)
@@ -114,13 +117,16 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
         f"""
         insert into shop_order as stored
             (tenant_id, shop_id, source_id, order_number, status, source_status, total, currency,
-             source_created_at, source_updated_at, read_number, fetched_at, gone_at)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             source_created_at, source_updated_at, read_number, fetched_at, gone_at, total_original,
+             total_current, total_refunded)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (tenant_id, shop_id, source_id) do update
         set order_number = excluded.order_number, status = excluded.status,
             source_status = excluded.source_status, total = excluded.total, currency = excluded.currency,
             source_created_at = excluded.source_created_at, source_updated_at = excluded.source_updated_at,
-            read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
+            read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = excluded.gone_at,
+            total_original = excluded.total_original, total_current = excluded.total_current,
+            total_refunded = excluded.total_refunded
         where {IS_NEWER}
         returning id
         """,
@@ -138,6 +144,9 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
             read.read_number,
             read.fetched_at,
             gone_at,
+            order.total_original,
+            order.total_current,
+            order.total_refunded,
         ),
     ).fetchone()
     if not row:
@@ -152,12 +161,12 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
             """
             insert into order_line
                 (tenant_id, order_id, source_id, source_variant_id, sku, title, quantity, unit_price, currency,
-                 source_updated_at)
-            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 source_updated_at, quantity_current)
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             on conflict (tenant_id, order_id, source_id) do update
             set source_variant_id = excluded.source_variant_id, sku = excluded.sku, title = excluded.title,
                 quantity = excluded.quantity, unit_price = excluded.unit_price, currency = excluded.currency,
-                source_updated_at = excluded.source_updated_at
+                source_updated_at = excluded.source_updated_at, quantity_current = excluded.quantity_current
             """,
             [
                 (
@@ -171,6 +180,7 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
                     line.unit_price,
                     line.currency,
                     order.source_updated_at,
+                    line.quantity_current,
                 )
                 for line in order.lines
             ],

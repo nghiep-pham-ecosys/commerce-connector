@@ -21,6 +21,7 @@ from commerce_connector import dead_events, db, intake
 from commerce_connector import worker as worker_module
 from commerce_connector.reader import (
     AccessError,
+    NoReaderError,
     PermanentError,
     Resource,
     SetupError,
@@ -28,6 +29,7 @@ from commerce_connector.reader import (
     TemporaryError,
     ThrottledError,
 )
+from commerce_connector.secret_box import KEYS_VARIABLE
 from commerce_connector.worker import Claim, LeaseLost, Settings, Worker, parse_topic
 from fake_reader import PRICE, SKU, TEN, TITLE, FakeReader, at, order, product, stock
 from support import MigratedDatabaseTest, SilentProxy
@@ -1404,18 +1406,134 @@ class ProcessTest(WorkerTest):
         output = process.communicate(timeout=10)[1]
         self.assertEqual(process.returncode, 0, output)
 
-    def test_command_without_a_reader_claims_nothing(self) -> None:
+    def test_command_without_its_settings_claims_nothing(self) -> None:
         event = self.add()
         result = subprocess.run(
             [sys.executable, "-m", "commerce_connector.worker"],
-            env=os.environ | {"CONNECTOR_DB_NAME": self.dbname},
+            env=os.environ | {"CONNECTOR_DB_NAME": self.dbname, KEYS_VARIABLE: ""},
             capture_output=True,
             text=True,
             timeout=30,
         )
         self.assertEqual(result.returncode, 1)
-        self.assertIn("no mapper for a platform yet (issue #7)", result.stderr)
+        self.assertIn(f"The worker cannot start: Set {KEYS_VARIABLE}", result.stderr)
         self.assertEqual(self.event(event, "status, attempts"), ("pending", 0))
+
+
+class VariationTest(WorkerTest):
+    """WooCommerce sends product events with the id of a variation. V1 and V2 belong to product 501."""
+
+    def products(self) -> list[tuple]:
+        return self.rows("select source_id, gone_at is null from product order by 1")
+
+    def variants(self) -> list[tuple]:
+        return self.rows("select source_id, gone_at is null from variant order by 1")
+
+    def test_event_of_an_unknown_variation_updates_the_parent(self) -> None:
+        ended = self.run_event(product(minutes=3), topic="product.updated", source_id="V2", minutes=3)
+        self.assertEqual(ended, ("done", "applied"))
+        self.assertEqual(self.products(), [("501", True)])
+        self.assertEqual(self.variants(), [("V1", True), ("V2", True)])
+        self.assertEqual([request.source_id for request in self.reader.requests], ["V2"])
+
+    def test_deleted_variation_leads_to_the_stored_parent(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", product(variants=("V1",)))
+        self.reader.requests.clear()
+        # The time of the parent did not move.
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "applied"))
+        self.assertEqual([request.source_id for request in self.reader.requests], ["V2", "501"])
+        self.assertEqual(self.products(), [("501", True)])
+        self.assertEqual(self.variants(), [("V1", True), ("V2", False)])
+
+    def test_deleted_variation_never_removes_the_parent(self) -> None:
+        """Both reads are empty, but the event was not about the parent. Its own event will come."""
+        self.run_event(product(), topic="product.updated", source_id="501")
+        self.reader.set(PRODUCT, "501", None)
+        self.assertEqual(self.run_event(None, topic="product.deleted", source_id="V2"), ("done", "not_visible"))
+        self.assertEqual(self.products(), [("501", True)])
+
+    def test_second_read_gets_only_the_time_that_is_left(self) -> None:
+        self.run_event(product(), topic="product.updated", source_id="501")
+        times = []
+
+        class Slow(FakeReader):
+            def read(inner, request, timeout_seconds):  # noqa: N805
+                times.append(timeout_seconds)
+                time.sleep(0.2)
+                return None if request.source_id == "V2" else product(variants=("V1",))
+
+        self.add("product.deleted", "V2")
+        self.new_worker(Slow(), read_timeout=5).step()
+        self.assertEqual(times[0], 5)
+        self.assertLessEqual(times[1], 4.8)
+        self.add("product.deleted", "V2")
+        self.new_worker(Slow(), read_timeout=0.1).step()
+        self.assertEqual(len(times), 3)
+
+    def test_variation_is_stale_by_its_own_time(self) -> None:
+        """The parent is older than the event, and that is no reason to wait. An old variation is one."""
+        old_parent = replace(product(minutes=0), variants=product(minutes=5).variants)
+        event = {"topic": "product.updated", "source_id": "V2", "minutes": 5}
+        self.assertEqual(self.run_event(old_parent, **event), ("done", "applied"))
+        self.assertEqual(self.run_event(product(minutes=6, variants=("V1", "V2")), **event), ("done", "applied"))
+        # Now the parent is newer than the event, but the variation that the event named is still the old one.
+        old_variation = replace(product(minutes=10), variants=product(minutes=5).variants)
+        late = {"topic": "product.updated", "source_id": "V2", "minutes": 9}
+        self.assertEqual(self.run_event(old_variation, **late), ("pending", None))
+
+    def test_copy_that_knows_the_change_of_a_variation_closes_the_event(self) -> None:
+        self.run_event(product(minutes=9), topic="product.updated", source_id="501")
+        ended = self.run_event(product(minutes=5), topic="product.updated", source_id="V2", minutes=9)
+        self.assertEqual(ended, ("done", "older"))
+
+    def test_only_a_woocommerce_product_may_come_back_with_another_id(self) -> None:
+        shopify = self.add_shop(self.acme, "other", platform="shopify")
+        self.assertEqual(
+            self.run_event(product(), topic="products/update", source_id="V2", shop=shopify), ("pending", None)
+        )
+        self.assertEqual(self.run_event(order("1002"), source_id="1001"), ("pending", None))
+        self.assertEqual((self.products(), self.live()), ([], None))
+
+    def test_order_with_the_id_of_a_variation_is_no_variation(self) -> None:
+        self.run_event(product(variants=("1001",)), topic="product.updated", source_id="501")
+        self.reader.requests.clear()
+        self.assertEqual(self.run_event(None, source_id="1001"), ("done", "not_visible"))
+        self.assertEqual(len(self.reader.requests), 1)
+
+
+class MapperErrorsTest(WorkerTest):
+    def test_platform_without_a_reader_waits_and_loses_no_try(self) -> None:
+        event = self.add()
+        self.reader.set(ORDER, "1001", NoReaderError())
+        self.worker.step()
+        columns = "status, error_class, attempts, waits, next_attempt_at > now() + interval '29 minutes'"
+        found = self.event(event, columns)
+        self.assertEqual(found, ("pending", "no_reader", 0, 0, True))
+
+    def test_unknown_status_is_stored_and_reported(self) -> None:
+        steps = [
+            order(status="unknown", source_status="wc-lay-away"),
+            order(minutes=1, status="unknown", source_status="x y: a@b"),
+        ]
+        with self.assertLogs("commerce_connector.worker", "WARNING") as logs:
+            for step in steps:
+                self.run_event(step)
+        self.assertIn(f"shop {self.shop}: order 1001 has the status wc-lay-away, which is not", logs.output[0])
+        self.assertIn("has the status (not shown), which", logs.output[1])
+        self.assertEqual(self.rows("select status, source_status from shop_order"), [("unknown", "x y: a@b")])
+        with self.assertNoLogs("commerce_connector.worker", "WARNING"):
+            self.run_event(order(minutes=2))
+
+    def test_parts_of_the_total_are_stored_and_replaced(self) -> None:
+        query = "select total_original, total_current, total_refunded from shop_order"
+        self.run_event(order(total_original=Decimal(30), total_current=Decimal(20), total_refunded=Decimal("4.68")))
+        self.assertEqual(self.rows(query), [(Decimal(30), Decimal(20), Decimal("4.68"))])
+        self.run_event(order(minutes=1, total_refunded=Decimal(0)))
+        self.assertEqual(self.rows(query), [(None, None, Decimal(0))])
+        lines = tuple(replace(line, quantity_current=Decimal(1)) for line in order().lines)
+        self.run_event(replace(order(minutes=2), lines=lines))
+        self.assertEqual(self.rows("select distinct quantity, quantity_current from order_line"), [(2, 1)])
 
 
 class SettingsTest(TestCase):
