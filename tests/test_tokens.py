@@ -12,6 +12,7 @@ from unittest import TestCase, mock
 from uuid import uuid4
 
 from commerce_connector import credentials, db, platform_http, tokens
+from commerce_connector.platform_http import NoAnswer
 from commerce_connector.reader import (
     AccessError,
     SetupError,
@@ -216,22 +217,25 @@ class LockTest(TokenTest):
 
     def test_shops_do_not_wait_for_each_other(self) -> None:
         shops = [self.add_shopify("acme"), self.add_shopify("acme-two")]
-        self.fake.delay = 3
-        started = time.monotonic()
+        # No request is answered before both have arrived.
+        self.fake.hold = threading.Barrier(2, timeout=20).wait
         together(*[lambda shop=shop: self.provider.get(self.acme, shop) for shop in shops])
-        self.assertLess(time.monotonic() - started, 5)
+        self.assertEqual(self.fake.grants(), ["client_credentials"] * 2)
 
     def test_new_events_do_not_wait_for_a_token_request(self) -> None:
         shop = self.add_shopify()
-        self.fake.delay = 4
+        written = threading.Event()
+        self.fake.hold = lambda: written.wait(20)  # the request is open until both rows are written
         with ThreadPoolExecutor(1) as pool:
             caller = pool.submit(self.provider.get, self.acme, shop)
-            self.wait_for(lambda: self.fake.requests)
-            started = time.monotonic()
-            self.add_event(self.acme, shop, "D1")
-            self.as_tenant(self.acme, "update shop set currency = 'USD'")
-            self.assertLess(time.monotonic() - started, 2)
-            caller.result(20)
+            try:
+                self.wait_for(lambda: self.fake.requests)
+                self.add_event(self.acme, shop, "D1")
+                self.as_tenant(self.acme, "update shop set currency = 'USD'")
+                self.assertFalse(caller.done())
+            finally:
+                written.set()
+            caller.result(30)
 
     def test_waiting_has_an_end(self) -> None:
         shop = self.add_shopify()
@@ -264,11 +268,25 @@ class LockTest(TokenTest):
         self.assertEqual(self.provider.authorize_with_code(self.acme, shop, code), "active")
 
     def test_request_ends_early_enough_to_save_the_answer(self) -> None:
+        """Compares the two ends themselves. That a request keeps to its end: `test_platform_http.DeadlineTest`."""
         shop = self.add_shopify()
-        self.fake.delay = 3
-        started = time.monotonic()
-        self.fails(TemporaryError, lambda: self.provider.get(self.acme, shop, 5), "no answer")
-        self.assertLess(time.monotonic() - started, 2.9, "4 of the 5 seconds are kept for the saving")
+        ends = {}
+        connect = db.connect
+
+        def noted_connect(*arguments, **options):
+            conn = connect(*arguments, **options)
+            ends["database"] = conn.deadline
+            return conn
+
+        def noted_request(_method, _url, deadline, **_):
+            ends["request"] = deadline
+            raise NoAnswer("nothing came")
+
+        with mock.patch.object(db, "connect", noted_connect), mock.patch.object(
+            self.provider.http, "request", noted_request
+        ):
+            self.fails(TemporaryError, lambda: self.provider.get(self.acme, shop, 12), "no answer")
+        self.assertLessEqual(ends["request"], ends["database"] - self.provider.settings.save)
 
     def test_no_request_if_the_answer_could_not_be_saved(self) -> None:
         shop = self.add_shopify()
@@ -350,9 +368,8 @@ class LostAnswerTest(TokenTest):
         self.go(process)
         self.read_line(process, "written")
         process.wait(10)
-        started = time.monotonic()
+        # Waits for the lock for 21 s at most, far less than the idle limit of the dead process.
         credential = self.provider.get(self.acme, shop)
-        self.assertLess(time.monotonic() - started, 10, "the lock of the dead process must be free")
         self.assertEqual(self.fake.grants(), ["refresh_token"] * 2)
         self.assertEqual(credential.secret.reveal(), self.fake.newest(DOMAIN)["access_token"])
 
@@ -375,6 +392,33 @@ class LostAnswerTest(TokenTest):
             self.fails(TemporaryError, lambda: self.provider.get(self.acme, shop), "database")
         self.provider.get(self.acme, shop)
         self.assertEqual(self.fake.grants(), ["refresh_token"] * 2)
+
+    def test_database_too_slow_after_the_request(self) -> None:
+        """Shopify has made the new pair, but the time ends before it is stored. The old refresh token still works."""
+        store = credentials.store
+
+        def time_ends_before(conn, *arguments):
+            conn.deadline = time.monotonic()
+            store(conn, *arguments)
+
+        def time_ends_after(conn, *arguments):
+            store(conn, *arguments)
+            conn.deadline = time.monotonic()  # the commit may arrive or not, and nobody can tell
+
+        for name, slow in (("acme", time_ends_before), ("acme-two", time_ends_after)):
+            with self.subTest(slow=slow.__name__):
+                shop, domain = self.connected(name), f"{name}.myshopify.com"
+                old = self.fake.newest(domain)
+                self.use_up(shop)
+                with mock.patch.object(credentials, "store", slow):
+                    self.fails(TemporaryError, lambda shop=shop: self.provider.get(self.acme, shop), "database")
+                made = self.fake.newest(domain)
+                self.assertNotEqual(made["refresh_token"], old["refresh_token"])
+                self.assertEqual(self.shop(shop), "active")
+                self.assertEqual(self.provider.get(self.acme, shop).secret.reveal(), made["access_token"])
+                self.use_up(shop)
+                self.provider.get(self.acme, shop)  # the stored refresh token is the new one
+                self.assertEqual(self.fake.requests[-1][1]["refresh_token"], made["refresh_token"])
 
     def test_lost_answer_to_a_code_needs_a_new_authorization(self) -> None:
         """The documented limit: the code works once, and the new pair has retired the old one."""

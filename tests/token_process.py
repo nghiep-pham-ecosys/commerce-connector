@@ -38,6 +38,9 @@ if mode in ("die-before-commit", "freeze-before-commit"):
     original_save = tokens.TokenProvider._save
     tokens.TokenProvider._save = stop_before_commit
     settings = tokens.Settings(total=6, request=2, save=1, connect_timeout=2)
+if mode == "die-before-commit":
+    # Postgres would end the idle transaction only after 45 s, so nothing but the death of the process frees the lock.
+    settings = tokens.Settings(total=60, request=30, save=15, connect_timeout=5)
 
 box = SecretBox.from_environment()
 say("ready")

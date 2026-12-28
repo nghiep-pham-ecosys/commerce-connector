@@ -91,6 +91,7 @@ class FakeShopify:
         self.scopes = SCOPES
         self.life = 3600
         self.delay = 0.0
+        self.hold: Callable[[], object] = lambda: None  # called in every request; the answer waits for it
         # One entry per request, first in first out: a status, (status, body), "lost" (done, but no answer),
         # "cut" (nothing done, no answer), or a function that gets the handler.
         self.faults: list[int | tuple[int, bytes] | str | Callable] = []
@@ -167,6 +168,7 @@ class FakeShopify:
             fault = self.faults.pop(0) if self.faults else None
         try:
             time.sleep(self.delay)
+            self.hold()
             if callable(fault):
                 return fault(handler)
             if fault == "cut":
