@@ -10,7 +10,7 @@
 - Many shops of many tenants share one connector. One forgotten filter must not show the orders of another tenant.
 - The project must run on one machine, for free, with no hosted service.
 - Two platforms need two kinds of credentials. Some of them expire within hours.
-- The code should show the hard parts (locks, retries, limits), not hide them in a framework.
+- The hard parts (locks, retries, limits) should stay visible in the code.
 
 ## Decision
 
@@ -39,7 +39,8 @@ Python 3.12, synchronous code. The three processes share one package and one dat
 | Tests | `unittest`, a real Postgres, a local fake platform server | Row level security cannot be tested with a mock |
 
 The migration runner applies each file once, in order, in a transaction, under one advisory lock. It records the file
-name and hash. Migrations only go forward.
+name and hash. Migrations only go forward. A data migration must set each tenant in turn; without one it changes
+nothing (section 3).
 
 ### 3. Tenancy: one schema, `tenant_id`, row level security
 
@@ -57,8 +58,9 @@ name and hash. Migrations only go forward.
 - Foreign keys and unique keys include `tenant_id`. Postgres
   [does not apply row security to these checks](https://www.postgresql.org/docs/18/ddl-rowsecurity.html), so a key
   without it could link to, or reveal, a row of another tenant.
-- One exception: a shop can be connected only once in the whole system. A second tenant that tries learns that the
-  shop is taken. This is accepted.
+- One exception: the normalised shop address is unique in the whole system. A second tenant that tries to connect the
+  shop learns that it is taken. This is accepted. For WooCommerce the address is separate from the random webhook key.
+  Two different addresses that lead to the same site are not detected.
 
 Three database roles:
 
@@ -66,19 +68,29 @@ Three database roles:
 |---|---|
 | `connector_owner` | owns the tables and runs migrations; the forced policy applies to it too |
 | `connector_app` | used by all three processes; owns nothing and has no `BYPASSRLS` |
-| `connector_router` | cannot log in; has `BYPASSRLS`; owns the three functions below and nothing else |
+| `connector_router` | cannot log in; has `BYPASSRLS`; owns the four functions below and nothing else |
 
-Some steps come before the tenant is known. They use three narrow `SECURITY DEFINER` functions:
+Some steps come before the tenant is known. They use four narrow `SECURITY DEFINER` functions:
 
 | Function | Returns |
 |---|---|
 | find a shop by its public key | tenant id and shop id |
 | claim due events | event id, tenant id, shop id and claim token |
 | list shops that are due for reconciliation | tenant id and shop id |
+| list all shops, for key rotation | tenant id and shop id |
 
 They return ids only. They follow the Postgres advice on
-[writing such functions safely](https://www.postgresql.org/docs/18/sql-createfunction.html): a fixed `search_path`, and
-execute rights for `connector_app` only.
+[writing such functions safely](https://www.postgresql.org/docs/18/sql-createfunction.html):
+
+- The `search_path` is fixed, with `pg_temp` last.
+- Execute is revoked from `PUBLIC` in the same transaction that creates the function. Only `connector_app` gets it.
+- `BYPASSRLS` gives no table rights, so `connector_router` gets narrow ones: read `shop`, `raw_event` and
+  `reconciliation_run`; update `raw_event` and the column `shop.last_claimed_at`.
+- `connector_app` is not a member of `connector_router` or `connector_owner`.
+
+**Tests connect as `connector_app`.** The default user of the Docker image is a superuser and passes every policy, so
+an isolation test with that user proves nothing. The test that looks for missing policies has a short list of named
+exceptions, such as the table of the migration runner.
 
 **Limit of this design:** the application sets its own tenant id. Row level security therefore stops a forgotten
 filter. It does not stop an attacker who can run any SQL as the application. Queries use parameters for that reason.
@@ -90,31 +102,51 @@ The platform clients ask one interface for a credential. They do not know how it
 | Kind | Use | Facts |
 |---|---|---|
 | Shopify client credentials | first; own development stores | app and store must be in the same organization; the token lives 24 h and has no refresh token ([source](https://shopify.dev/docs/apps/build/authentication-authorization/client-credentials-grant)) |
-| Shopify authorization code | second; other shops | the offline token lives 1 h, the refresh token 90 days ([source](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens)) |
+| Shopify authorization code | second; other shops | the offline token lives 1 h, the refresh token 90 days ([source](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens)); see the limits below |
 | WooCommerce key and secret | all WooCommerce shops | HTTP Basic over HTTPS; a key can be read-only ([source](https://developer.woocommerce.com/docs/apis/rest-api/authentication/)) |
+
+**One caller at a time per shop, for every Shopify grant.** Shopify says that
+[a refresh and a new request must not overlap](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens),
+because each one retires the other's result. The provider takes a
+[transaction-level advisory lock](https://www.postgresql.org/docs/18/explicit-locking.html) on the shop id. Then it
+checks again if a new token is needed, asks for it and saves the result in the same transaction.
+
+- The lock covers the first request, a refresh and a new authorization. A lock on the credential row would miss the
+  first request, because that row does not exist yet.
+- A `FOR UPDATE` lock on the `shop` row is not used. It would block the foreign key check of each new event, so the
+  intake would wait for the platform.
+- The lock is held during one HTTP call. That is accepted: the call has a short timeout, only token callers of the
+  same shop wait, and a crash releases the lock.
 
 Rules for the authorization code grant:
 
 - Ask for an expiring token with `expiring=1`. The
   [documented default](https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens)
   is still a non-expiring one, but new apps must use expiring tokens.
-- One caller at a time per shop. Shopify says that
-  [a refresh and a new request must not overlap](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens),
-  because each one retires the other's result. The provider locks the credential row, checks again if a refresh is
-  still needed, refreshes and saves the new pair in the same transaction.
-- This lock is held during one HTTP call. That is accepted: the call has a short timeout, only callers for the same
-  shop wait, and a crash releases the lock.
 - After a lost answer, retry with the refresh token that is stored. It stays valid until the new one is used, a new
   token is acquired, 30 days after its first use, or its own expiry, whichever comes first (same source).
-- A 401 with `invalid_grant` means "authorize again". The shop is paused and reported. It is not retried.
+- A 401 with `invalid_grant` means "authorize again"
+  ([source](https://shopify.dev/docs/apps/build/authentication-authorization/authenticate-standalone-apps)). The shop
+  is paused and reported. It is not retried. Its events wait
+  ([ADR 0002](0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
+
+**Limits outside the own organization.** A custom app
+[may serve one merchant only](https://www.shopify.com/legal/api-terms) (our reading, not legal advice). It also needs
+an enforced [IP allowlist](https://shopify.dev/docs/apps/build/dev-dashboard/ip-allowlist): apps created after
+2026-11-20 already do, all apps do from 2027-01-01. Many merchants through this grant would mean a public app with a
+review by Shopify. v0.1.0 does not go there.
 
 ### 5. Secrets at rest
 
 - Tokens, consumer keys and webhook secrets are encrypted in the application, before they reach Postgres.
 - The encrypted text also holds the tenant id and shop id. They are checked after decryption, so a value copied to
   another row is refused.
-- The key list comes from the environment. The first key encrypts, all keys decrypt. Rotation adds a key, encrypts the
-  rows again and removes the old key.
+- The key list comes from the environment. The first key encrypts, all keys decrypt. Each row stores a short id of its
+  key, never the key.
+- Rotation has a fixed order. First every process gets the list with the new key in front. Then a job takes the list
+  of all shops, sets the tenant for each one, takes the shop's token lock and encrypts its rows again. The lock stops
+  the job from writing an old pair over a new one. The old key is removed only after a count per tenant shows that no
+  row uses it.
 - The Shopify client secret belongs to the app, not to a shop. It stays in the environment and never enters the database.
 - A database dump alone does not reveal a token. A stolen machine with both the key and the database does.
 - A lost key means that every shop must connect again. No orders are lost.
@@ -132,7 +164,7 @@ Rules for the authorization code grant:
 | FastAPI | Its main gain is typed bodies, but the signature needs the raw bytes first |
 | Starlette or another async framework | The rest of the code is synchronous; two styles cost more than they give at this size |
 | `http.server` from the standard library | Python's own docs [do not recommend it for production](https://docs.python.org/3.12/library/http.server.html) |
-| Shopify's Python package [`shopifyapp`](https://github.com/Shopify/shopify-app-python) | It covers one of two platforms, and the token lock and cost budget are parts this project wants to show. It is a good reference to compare with, and a better start for an app that serves only Shopify |
+| Shopify's Python package [`shopifyapp`](https://github.com/Shopify/shopify-app-python) | It covers one of two platforms, and the token lock and the cost budget are the parts this project exists to build. It is a good reference to compare with, and a better start for an app that serves only Shopify |
 | asyncpg | It is [built for `asyncio`](https://magicstack.github.io/asyncpg/current/) |
 | psycopg2 | The older generation; a new project has no reason to start there |
 | SQLAlchemy ORM | Hides when a transaction starts, which is where the tenant is set |
@@ -153,6 +185,6 @@ Rules for the authorization code grant:
 
 ## Revisit when
 
-- the connector must run as a hosted service;
+- the connector must run as a hosted service, or for shops of other merchants;
 - one tenant needs its own region or its own backup;
 - the event table becomes the bottleneck in a load test against the fake server.

@@ -77,31 +77,58 @@ the source. A repeated delivery gets a 200 and changes nothing.
   [source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php)
   (`get_new_delivery_id`) builds it from the webhook id and the current second. Two orders changed in the same second
   can share one id. The delivery key is therefore the delivery id, the resource id and the modified time from the body.
+  A delete event carries only the id (same source, `build_payload`), so the fixed text `none` takes the place of the
+  time. The key is never null.
 
 ### 3. Worker: claim, read, apply
 
 1. **Claim.** A short transaction takes one due event with `FOR UPDATE SKIP LOCKED`, writes a lease and a random claim
-   token, and commits. The shop that was served longest ago comes first, so a busy shop cannot block the others.
+   token, and commits. The shop with the oldest `last_claimed_at` comes first, so a busy shop cannot block the others.
+   The claim skips shops that are not active, so the events of a paused shop wait and lose no try.
 2. **Read.** The worker asks the platform for the resource. No database transaction is open during this call.
-3. **Apply.** One transaction closes the event and writes the common model. Closing works only if the claim token is
-   still the same. If the lease ran out and another worker took the event, the whole transaction is rolled back.
+3. **Apply.** One transaction closes the event and writes the common model.
 
+**Lease and token.** Every status change by a worker (done, retry, wait, dead) requires the current claim token. If
+another worker took the event, the whole transaction is rolled back. The lease is longer than the total HTTP timeout.
 If the process stops at any point, the lease ends and the event is claimed again.
 
 **Newer state only.** A row is replaced only if the new state is not older. The order is: source modified time, then
-the time when our read started. The second value decides when two edits share one second. It also helps when a change
-does not move the source time.
+`fetched_at`, the time when our read started, taken from the database clock. The second value decides when two edits
+share one second or a change does not move the source time. Two reads that overlap can then keep the older stock value
+until the next comparison. This is accepted.
 
-**Deletes.** A resource is marked as gone only if the event was a delete **and** the platform returns nothing without
-an error. Any other empty answer is recorded as "not visible". Rows are never removed by an event.
+- The check and the write are one conditional upsert, or one step under a lock on the parent row. A separate read and
+  write would lose updates.
+- Marking a row as gone follows the same order and sets `fetched_at`. An empty read has no source time, so only
+  `fetched_at` counts. Otherwise a slow older read brings a deleted order back.
+- If the read returns an older source time than the event had, the read was stale. The event is retried, not closed.
+- Only reconciliation may go against this order, in one case (section 4).
 
-**Retries.** Timeouts, 5xx and network errors are retried with growing waits and random jitter. An event that must wait
-for the rate budget goes back to the queue and does not lose a try. After the last try it moves to the dead-letter
-list, which is a status in the same table, with an error class and no payload. It can be replayed.
+**Parent and children.** They are written as one set, and only if the parent's new state wins. Order lines are
+replaced as a set. Variants, and stock levels of an item, that are missing from a complete read get `gone_at`. A
+partial or paged list of children never counts as complete.
+
+**Deletes.** A resource is marked as gone in two cases:
+
+- A delete event came, and the read by id returns nothing without an error.
+- WooCommerce returns the status `trash`. Its delete event means "moved to trash"
+  ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php), `order.deleted`), and the
+  [read by id](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) still finds a trashed order.
+
+Any other empty answer is recorded as "not visible". So is an empty answer for an order outside the visible window,
+even after a delete event: the topic header is not signed, and such an order always reads as empty. A later successful
+read of a live resource clears `gone_at`. The WooCommerce topics for "restored" are subscribed for that reason.
+
+**Retries.** Timeouts, 5xx and network errors are retried with growing waits and random jitter. `attempts` goes up at
+claim time, so an event that kills the process also runs out of tries. A wait for the rate budget gives the try back.
+After the last try the event moves to the dead-letter list, which is a status in the same table, with an error class
+and no payload. If the last try ended in a crash, the claim step moves it there. It can be replayed.
 
 ### 4. Reconciliation is the source of correctness
 
-Two comparisons run per shop. Only one run per shop is active at a time.
+Two comparisons run per shop. Only one run per shop is active at a time: the run holds a
+[session-level advisory lock](https://www.postgresql.org/docs/18/explicit-locking.html) on the shop id, separate from
+the token lock. A crash releases it. An unfinished row in the run table does not block the next run.
 
 | | Change read | Full comparison |
 |---|---|---|
@@ -116,7 +143,9 @@ The numbers are starting values, not measured results. They are settings.
   [`modified_after`](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) with
   `dates_are_gmt`, always in UTC.
 - **The cursor uses the platform's clock.** It is the newest source time on the first page, never our own time.
-  It is saved only when the run is complete.
+  It is saved only when the run is complete. An empty first page keeps the old cursor.
+- **The first load has no cursor.** It reads slices of time, newest first, and saves its progress after each complete
+  slice. After a crash it goes on from there. The newest slice sets the cursor.
 - **Newest first.** If an item changes while pages are read, the others move back. A row is then read twice, not
   skipped. A delete can still cause a skip; the full comparison catches it.
 - **Long lists are split by time.** Shopify stops paging
@@ -133,16 +162,23 @@ Each difference gets one class:
 | missing here | the shop has it, the copy does not | add it |
 | stale here | the shop's state is newer | replace it |
 | different at the same time | same source time, other total or stock | replace it and report it; this points to a bug or a silent change |
-| gone at source | inside the visible window, absent from the full list, and a read by id confirms it | mark as gone |
+| gone at source | inside the visible window, absent from the full list, and a read by id confirms it (empty or `trash`) | mark as gone |
 | not visible | outside the window that the platform lets us read | keep it and count it separately |
-| newer here | the copy was updated after the page was read | no action |
+| newer here | our source time is newer, and our `fetched_at` is later than the start of the page read | no action |
+| time went back | our source time is newer, but we read it before the page read started, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
 
 A repair uses the same mapper and the same "newer state only" rule as the worker. A second run directly after the first
 therefore changes nothing, unless the shop changed. The report holds counts and ids, no personal data.
 
 **The visible window.** By default Shopify shows only
 [orders created in the last 60 days](https://shopify.dev/docs/api/usage/access-scopes). Older ones need an extra scope.
-An older order that is absent is "not visible". It is not an error.
+An older order that is absent is "not visible". It is not an error. The window is a setting per shop, because the
+extra scope changes it. Orders in the last day of the window also count as "not visible" when they are absent, because
+they can leave it during a run.
+
+**Safety stop.** A wrong or restored shop address can make every row look gone. If one full comparison would mark more
+than 10 rows and more than 10% of a resource as gone, it marks none, reports it and waits for a person. Both numbers
+are starting values.
 
 ### 5. Platform clients
 
@@ -158,7 +194,7 @@ An older order that is absent is "not visible". It is not an error.
 - **A throttle is not a 429.** GraphQL answers
   [HTTP 200 with the code `THROTTLED`](https://shopify.dev/docs/api/usage/response-codes). The client checks `errors`
   in every answer before it uses the data.
-- **WooCommerce.** No API rate limit is documented on the pages read, and a host may set one. The client uses its own
+- **WooCommerce.** No API rate limit is documented on the [REST API page](https://developer.woocommerce.com/docs/apis/rest-api/), and a host may set one. The client uses its own
   low limit per shop and obeys 429 and `Retry-After`.
 - **Ask for less.** Shopify queries name no personal field. WooCommerce calls use
   [`_fields`](https://developer.wordpress.org/rest-api/using-the-rest-api/global-parameters/) to limit the answer, and
@@ -187,7 +223,7 @@ A person repairs the subscription, because the connector has no write access.
 | Do the work inside the request | A slow platform call breaks the 5 s limit, and WooCommerce does not send again |
 | Webhooks only | Lost events stay lost |
 | Polling only | Correct and simpler, but slow to notice a change; webhooks shorten the delay |
-| Google Pub/Sub or Amazon EventBridge for Shopify | Shopify offers both, but they are cloud services and do not help WooCommerce |
+| Google Pub/Sub or Amazon EventBridge for Shopify | Shopify [offers both](https://shopify.dev/docs/apps/build/webhooks/subscribe), but they are cloud services and do not help WooCommerce |
 | Shopify Events instead of classic webhooks | Fewer topics, and the official pages disagree on its status |
 | Shopify subscriptions through the API | They can be listed, but Shopify deletes them after repeated failures and creating them is a write call |
 | "Exactly once" delivery | Cannot be promised over HTTP; the plan is "at least once" with an apply step that is safe to repeat |

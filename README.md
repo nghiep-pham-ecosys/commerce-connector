@@ -68,6 +68,7 @@ flowchart LR
     C -- read only --> W
     C --> M
     M -- newer state only --> D
+    D -- stored state --> R
     R --> F
 ```
 
@@ -107,8 +108,9 @@ Facts that are unclear or contradict each other are listed in
 - **Webhooks in the final run ([#9](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/9)).** A real store
   needs a public HTTPS address to send to. A free temporary tunnel is one option. Not decided.
 - **WooCommerce in the final run (#9).** It is not decided whether one of the two stores is a local WooCommerce shop.
-- **No issue yet** for three jobs: retention of old events, removal of a shop's data after an uninstall, and the
-  Shopify privacy topics.
+- **Out of scope for v0.1.0:** retention of old events, removal of a shop's data after an uninstall, and the Shopify
+  privacy topics. v0.1.0 runs only against own development stores with synthetic data. All three must exist before the
+  shop of any real merchant is connected.
 
 ## Quick start
 

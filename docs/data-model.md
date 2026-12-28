@@ -10,6 +10,7 @@ erDiagram
     SHOP ||--o{ SHOP_CREDENTIAL : uses
     SHOP ||--o{ RAW_EVENT : receives
     SHOP ||--o{ PRODUCT : sells
+    SHOP ||--o{ VARIANT : sells
     PRODUCT ||--|{ VARIANT : has
     SHOP ||--o{ SHOP_ORDER : takes
     SHOP_ORDER ||--o{ ORDER_LINE : contains
@@ -29,9 +30,12 @@ erDiagram
         uuid id PK
         uuid tenant_id FK
         text platform "shopify or woocommerce"
-        text shop_key "unique per platform"
+        text base_url "normalised, unique per platform"
+        text shop_key "found by intake, unique per platform"
         text currency
         text status "active, paused or authorize again"
+        int order_window_days "null means no limit"
+        timestamptz last_claimed_at
     }
     SHOP_CREDENTIAL {
         uuid id PK
@@ -39,6 +43,7 @@ erDiagram
         uuid shop_id FK
         text kind
         bytea ciphertext
+        text key_id "which key encrypted it"
         timestamptz expires_at
     }
     RAW_EVENT {
@@ -73,6 +78,7 @@ erDiagram
     VARIANT {
         uuid id PK
         uuid tenant_id FK
+        uuid shop_id FK
         uuid product_id FK
         text source_id
         text source_item_id "key for stock"
@@ -120,6 +126,7 @@ erDiagram
         numeric available "null means not tracked"
         timestamptz source_updated_at
         timestamptz fetched_at
+        timestamptz gone_at
     }
     SYNC_CURSOR {
         uuid id PK
@@ -127,6 +134,7 @@ erDiagram
         uuid shop_id FK
         text resource
         timestamptz newest_source_time
+        timestamptz loaded_back_to "progress of the first load"
         timestamptz completed_at
     }
     RATE_BUDGET {
@@ -173,6 +181,8 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
 
 - **Tenant.** Every table except `tenant` has `tenant_id` and a forced row level policy. In `tenant` the policy
   compares the table's own `id`. Foreign keys include `tenant_id`; the diagram leaves this out to stay readable.
+  Parents have a unique key on (`tenant_id`, `id`), or on (`tenant_id`, `shop_id`, `id`) if the child also has
+  `shop_id`. Children reference that key. A variant can therefore not point to a product of another shop.
   See [ADR 0001](adr/0001-stack-and-tenancy.md#3-tenancy-one-schema-tenant_id-row-level-security).
 - **Source.** Shop data keeps the id and the time of the platform. The source id is unique within a tenant and a shop
   (for a line: within its order). It is text, because Shopify and WooCommerce use different forms. A line takes its
@@ -186,20 +196,28 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   client must ask for enough decimals. Amounts are in the shop currency, and the connector does not round them.
 - **Status.** The common value comes from a short list. The platform's own value stays in `source_status`. A value that
   is not on the list becomes `unknown` and is reported. It is not guessed.
-- **Gone.** A row that no longer exists at the source gets `gone_at`. It is not removed.
+- **Gone.** A row that no longer exists at the source gets `gone_at`. It is not removed. Order lines are the exception:
+  they are replaced together with their order. When a row counts as gone:
+  [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply).
 
 ## How the platforms map
 
 | Common | Shopify | WooCommerce |
 |---|---|---|
+| shop address | shop domain | address of the site |
 | shop key | shop domain | long random key made by the connector |
 | product and variant | product with its variants | variable product with its variations; a simple product becomes one product with one variant |
 | stock | one level per inventory item and location | one quantity, stored under the location `default` |
 | order status | payment and fulfilment status, combined | one status |
-| removed resource | delete topic, then an empty read | delete topic, then an empty read |
+| removed resource | delete topic, then an empty read | delete topic, then status `trash` or a 404 |
 
 Order lines and stock levels have **no foreign key to a variant**. An order can arrive before its product, and a
 product can be deleted while its orders stay. They are matched by source id when both exist.
+
+WooCommerce product events also fire for variations
+([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php)), so the id in the event can be a variation. If the read returns a variation, or
+the id belongs to a stored variant, the worker reads and applies the parent product. The effect was not tested on a
+running shop.
 
 Two questions stay open for the mappers ([#7]): which Shopify total equals the WooCommerce total after an edit or a
 refund, and how to show stock that a WooCommerce variation shares with its parent.
