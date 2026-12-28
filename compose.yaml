@@ -1,0 +1,24 @@
+# Postgres for local development and for the tests. Start it with `just db-up`.
+# Keep the image in step with .github/workflows/ci.yml; a test compares the two.
+name: commerce-connector
+
+services:
+  postgres:
+    image: postgres:18.7-trixie@sha256:6ffe8a1f493d046f17c6ba72238347d9b9c63bf90d1dd385ecee394942eaf8bc
+    environment:
+      # A throwaway value. It is only acceptable because the port below is bound to this machine.
+      POSTGRES_PASSWORD: ${CONNECTOR_DB_ADMIN_PASSWORD:-local-dev-only}
+    ports:
+      - "127.0.0.1:${CONNECTOR_DB_PORT:-55440}:5432"
+    volumes:
+      # Since version 18 the image wants the volume here, not at /var/lib/postgresql/data.
+      - postgres-data:/var/lib/postgresql
+    healthcheck:
+      # Over TCP: the temporary server of the first start listens on the Unix socket only.
+      test: ["CMD", "pg_isready", "--host=127.0.0.1", "--username=postgres"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+
+volumes:
+  postgres-data:

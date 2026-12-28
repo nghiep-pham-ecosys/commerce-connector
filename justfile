@@ -6,9 +6,22 @@ set shell := ["bash", "-cu"]
 default:
     @just --list --unsorted
 
-# Unit tests (stdlib unittest, files tests/test_*.py)
+# Start Postgres on 127.0.0.1:55440 and wait until it is ready
+db-up:
+    docker compose up --detach --wait
+
+# Stop Postgres; the data stays in its volume
+db-down:
+    docker compose down
+
+# Create the roles and the development database, then apply the migrations
+db-migrate:
+    uv run --locked python -m commerce_connector.setup_database
+    uv run --locked python -m commerce_connector.migrate
+
+# All tests (unittest, files tests/test_*.py). They need `just db-up` and use databases of their own.
 test:
-    python3 -m unittest discover -v -s tests -p 'test_*.py'
+    uv run --locked python -m unittest discover -v -s tests -p 'test_*.py'
 
 # Lint GitHub workflows
 actionlint:
@@ -21,5 +34,5 @@ gitleaks:
     gitleaks dir --config .gitleaks-worktree.toml --redact --no-banner -v .
     gitleaks git --redact --no-banner -v .
 
-# Everything CI runs
-ci: test actionlint gitleaks
+# Everything CI runs. Starts Postgres if needed and leaves it running (`just db-down` stops it).
+ci: db-up test actionlint gitleaks
