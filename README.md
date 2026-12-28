@@ -4,8 +4,9 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 
 Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://github.com/nghiep-pham-ecosys) workspace.
 
-> **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner and
-> the functions that find a shop and claim an event. Nothing talks to a shop yet; everything else below is planned.
+> **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
+> functions that find a shop and claim an event, and the webhook intake. The intake was tested with synthetic
+> deliveries only, not with a real shop. Nothing works on the stored events yet; everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -45,7 +46,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (planned)"]
+    subgraph connector["Connector (intake built, the rest planned)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -115,8 +116,8 @@ Facts that are unclear or contradict each other are listed in
 
 ## Quick start
 
-You need Docker with Compose, Python 3.12 and [mise](https://mise.jdx.dev/). There is no connector to start yet. You
-can create the database and run the tests.
+You need Docker with Compose, Python 3.12 and [mise](https://mise.jdx.dev/). You can create the database, run the
+tests and start the webhook intake.
 
 ```sh
 mise install      # just, uv, gitleaks and actionlint at the pinned versions (.mise.toml)
@@ -141,11 +142,45 @@ The default password is a throwaway value for a database that only your machine 
 other host. The admin password is stored in the volume at the first start, so a later change of the variable has no
 effect on it.
 
+### Webhook intake
+
+```sh
+export CONNECTOR_ENCRYPTION_KEYS="<fernet-key>"
+export CONNECTOR_SHOPIFY_CLIENT_SECRET="<client-secret-of-your-app>"
+just intake       # http://127.0.0.1:8080
+```
+
+This prints a new Fernet key:
+`uv run python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"`.
+Keep it in a password manager. Without it the stored secrets cannot be read.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONNECTOR_ENCRYPTION_KEYS` | none, required | Fernet keys, separated by commas, newest first; the first one encrypts, all decrypt |
+| `CONNECTOR_SHOPIFY_CLIENT_SECRET` | none | client secret of the Shopify app; without it every Shopify delivery gets a 503 |
+| `CONNECTOR_SHOPIFY_CLIENT_SECRET_PREVIOUS` | none | the old client secret, only during a rotation |
+| `CONNECTOR_INTAKE_HOST` | `127.0.0.1` | address to listen on |
+| `CONNECTOR_INTAKE_PORT` | `8080` | port to listen on |
+
+| Route | For |
+|---|---|
+| `POST /webhooks/shopify` | all Shopify shops of the app |
+| `POST /webhooks/woocommerce/<key>` | one WooCommerce shop; the key is the `shop_key` of its row |
+
+- There is no command to connect a shop yet. The tests write the rows of a shop and its webhook secret themselves.
+- The intake speaks plain HTTP. A public address needs a proxy or a tunnel with HTTPS in front of it. That proxy must:
+  - buffer each request completely before it passes it on, and limit the number of connections. The intake alone
+    holds at most 200 connections, and a sender that drips single bytes can keep one open;
+  - not log the path, because it holds the key of a WooCommerce shop.
+- A setting that cannot work stops the start with a message that names the variable, never its value.
+- WooCommerce shows an error when you save a new webhook, because its first ping has no signature
+  ([ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md#2-intake-verify-find-store-answer)).
+
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `credentials.py` (stored webhook secrets), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |

@@ -1,6 +1,7 @@
 # ADR 0002: Webhook intake and reconciliation
 
-- **Status:** Accepted as a design. Only the event table and the claim function of section 3 exist
+- **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
+  and the event table and the claim function of section 3
   ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2)). Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
@@ -61,7 +62,34 @@ The price is one API call per event. The cost budget of the shop limits it (sect
   A valid Shopify signature for an unknown shop gives 404. None of these stores anything.
 - The event is committed first, then the answer is 200. If the database is down, the answer is 503. Shopify sends the
   event again; for WooCommerce, reconciliation finds the change.
-- Bodies are never logged. The size of a body is limited.
+- Bodies are never logged. The size of a body is limited to 5 MiB, our own number. A larger one gets a 413.
+- **After the signature.** A missing or malformed header, or a signed body that is not a JSON object with a usable id
+  and time, gives 400 and stores nothing. The 401 stays reserved for signatures.
+- **Shop that is not active.** Its events are stored and answered with 200, because they wait for the worker
+  (section 3).
+- **Topic that is not supported.** It gets a 200 and stores nothing, because an error would make the platform repeat it,
+  or disable the webhook, without any gain. A warning names the topic if it has the form of one. This also holds for the Shopify privacy topics: they must be built before
+  a real merchant's shop is connected, or a 200 would confirm a request that nobody handles.
+- **Stored secret that cannot be decrypted.** It counts as no match, so the answer is 401 and an error is logged. A
+  different answer would show that the key exists.
+- **Time to answer.** An unknown WooCommerce key takes the same steps as a known one: the same queries, one decryption
+  and one HMAC with a random secret. Small differences stay, for example when a rotation has two secrets to check.
+  This is accepted, because the key is long and random and the signature is still needed.
+- **Slow or silent database.** All database work of a request, from connecting to the commit, has one deadline of 3 s
+  in the client. When it passes, the connection is closed and the answer is 503. The connection class overrides
+  psycopg's `wait()`, which every statement goes through, also `COMMIT`; so no extra thread is needed, and a server
+  that is frozen or unreachable cannot hold a request. Connecting stops after 2 s, and Postgres stops a statement
+  after 2 s, but that second limit does not cover a commit. If the deadline passes during the commit, the event may be
+  stored although the answer was 503. The next delivery then gets "already stored".
+  Two limits remain for a database host given by name: the name lookup has no deadline, and the 2 s count for each
+  address of that name. An IP address avoids both.
+- **Refused after a valid signature.** The platform itself sent such a delivery, so a warning with the shop id and a
+  fixed reason text is logged, never a value from the request. One known case: WooCommerce does not check for an error
+  when it reads the resource ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php),
+  `get_wp_api_payload`), so it can sign and send an error text without an id. That gets a 400, and repeated failures
+  disable the webhook.
+- **Slow senders.** The intake holds at most 200 connections and closes one that sends nothing for 15 s. A sender that
+  drips single bytes is not stopped by this, so the HTTPS proxy in front must buffer requests and limit connections.
 - WooCommerce sends a ping without a signature when a webhook is created
   ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php),
   `deliver_ping`). It gets a 401 like any unsigned request. WooCommerce then

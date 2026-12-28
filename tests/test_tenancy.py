@@ -135,6 +135,7 @@ class TenantIsolationTest(MigratedDatabaseTest):
     def test_foreign_key_cannot_reach_another_tenant(self) -> None:
         acme, example = self.acme, self.example
         attempts = {
+            "credential to shop": lambda: self.add_credential(acme["tenant"], example["shop"]),
             "event to shop": lambda: self.add_event(acme["tenant"], example["shop"], "D2"),
             "product to shop": lambda: self.add_product(acme["tenant"], example["shop"], "P2"),
             "variant to product": lambda: self.add_variant(acme["tenant"], acme["shop"], example["product"], "V2"),

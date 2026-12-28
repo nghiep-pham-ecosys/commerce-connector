@@ -75,7 +75,8 @@ class KeyTest(MigratedDatabaseTest):
             self.add_order(self.acme, shop, "O1")
             self.add_level(self.acme, shop)
             self.add_event(self.acme, shop, "D1")
-        for table in ("product", "variant", "shop_order", "inventory_level", "raw_event"):
+            self.add_credential(self.acme, shop)
+        for table in ("shop_credential", "product", "variant", "shop_order", "inventory_level", "raw_event"):
             with self.subTest(table=table):
                 self.assertEqual(self.as_tenant(self.acme, f"select count(*) from {table}"), [(2,)])
 
@@ -86,7 +87,9 @@ class KeyTest(MigratedDatabaseTest):
         self.add_line(self.acme, order)
         self.add_level(self.acme, self.first)
         self.add_event(self.acme, self.first, "D1")
+        self.add_credential(self.acme, self.first)
         attempts = {
+            "shop_credential": lambda: self.add_credential(self.acme, self.first),
             "product": lambda: self.add_product(self.acme, self.first),
             "variant": lambda: self.add_variant(self.acme, self.first, product),
             "shop_order": lambda: self.add_order(self.acme, self.first),

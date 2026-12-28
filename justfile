@@ -19,6 +19,10 @@ db-migrate:
     uv run --locked python -m commerce_connector.setup_database
     uv run --locked python -m commerce_connector.migrate
 
+# Start the webhook intake on 127.0.0.1:8080. The README lists the variables it needs.
+intake:
+    uv run --locked python -m commerce_connector.intake
+
 # All tests (unittest, files tests/test_*.py). They need `just db-up` and use databases of their own.
 test:
     uv run --locked python -m unittest discover -v -s tests -p 'test_*.py'

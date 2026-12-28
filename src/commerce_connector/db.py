@@ -1,6 +1,8 @@
 """Database connections, and the one way to work as a tenant."""
 
+import math
 import os
+import time
 from collections.abc import Iterator
 from contextlib import contextmanager
 from uuid import UUID
@@ -24,37 +26,100 @@ PASSWORD_VARIABLES = {
 }
 
 
+class SettingsError(RuntimeError):
+    """An environment variable cannot be used. The message names the variable and never shows its value."""
+
+
+def text_setting(variable: str, default: str = "") -> str:
+    """Read a variable. Empty counts as not set."""
+    value = os.environ.get(variable) or default
+    try:
+        value.encode()
+    except UnicodeEncodeError:
+        # Python hides such bytes in the text. They would only fail later, inside a request.
+        raise SettingsError(f"{variable} holds bytes that are not valid UTF-8.") from None
+    return value
+
+
+def port_setting(variable: str, default: int) -> int:
+    value = text_setting(variable, str(default))
+    if not (value.isascii() and value.isdigit() and 1 <= int(value[:6]) <= 65535):
+        raise SettingsError(f"{variable} must be a port number from 1 to 65535.")
+    return int(value)
+
+
 def host() -> str:
-    return os.environ.get("CONNECTOR_DB_HOST", "127.0.0.1")
+    return text_setting("CONNECTOR_DB_HOST", "127.0.0.1")
 
 
 def port() -> int:
-    return int(os.environ.get("CONNECTOR_DB_PORT", "55440"))
+    return port_setting("CONNECTOR_DB_PORT", 55440)
 
 
 def database_name() -> str:
-    return os.environ.get("CONNECTOR_DB_NAME", "commerce_connector")
+    return text_setting("CONNECTOR_DB_NAME", "commerce_connector")
 
 
 def password(role: str) -> str:
     variable = PASSWORD_VARIABLES[role]
-    value = os.environ.get(variable) or DEFAULT_PASSWORD
+    value = text_setting(variable, DEFAULT_PASSWORD)
     if value == DEFAULT_PASSWORD and host() not in LOOPBACK_HOSTS:
-        raise RuntimeError(f"Set {variable}: the default password is only for a database on this machine.")
+        raise SettingsError(f"Set {variable}: the default password is only for a database on this machine.")
     return value
 
 
-def connect(role: str = APP_ROLE, dbname: str | None = None) -> psycopg.Connection:
-    """Connect as one role. No transaction is open until the code asks for one."""
-    return psycopg.connect(
+class DeadlineExceeded(psycopg.OperationalError):
+    """The database did not answer in time. The connection is closed; a commit may still have happened."""
+
+
+class DeadlineConnection(psycopg.Connection):
+    """A connection that never waits past one point in time, whatever it waits for.
+
+    psycopg sends every statement, also BEGIN and COMMIT, through wait(). So this one limit covers a
+    server or a network that goes silent, which a timeout of the server cannot do.
+    """
+
+    deadline = math.inf  # on the clock of time.monotonic()
+
+    def wait(self, gen, *args, **kwargs):
+        if self.deadline < math.inf:
+            kwargs["timeout"] = max(0.0, self.deadline - time.monotonic())
+        try:
+            return super().wait(gen, *args, **kwargs)
+        except psycopg.OperationalError:
+            if time.monotonic() < self.deadline:
+                raise
+            # Closing sends nothing that needs an answer. The rollback that follows then fails at once.
+            self.close()
+            raise DeadlineExceeded("the database did not answer in time") from None
+
+
+def connect(
+    role: str = APP_ROLE,
+    dbname: str | None = None,
+    *,
+    connect_timeout: int = 5,
+    statement_timeout_ms: int | None = None,
+    deadline_seconds: float = math.inf,
+) -> psycopg.Connection:
+    """Connect as one role. No transaction is open until the code asks for one.
+
+    The deadline counts from now and covers everything that is done on the connection. While the
+    connection is being made, `connect_timeout` is the limit, for each address of the host.
+    """
+    started = time.monotonic()
+    conn = DeadlineConnection.connect(
         host=host(),
         port=port(),
         user=role,
         password=password(role),
         dbname=dbname or database_name(),
-        connect_timeout=5,
+        connect_timeout=connect_timeout,
+        options=f"-c statement_timeout={statement_timeout_ms}" if statement_timeout_ms else None,
         autocommit=True,
     )
+    conn.deadline = started + deadline_seconds
+    return conn
 
 
 @contextmanager
