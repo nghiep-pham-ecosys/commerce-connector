@@ -3,7 +3,6 @@
 import hashlib
 import hmac
 import os
-import traceback
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlencode, urlsplit
@@ -13,6 +12,7 @@ from commerce_connector.credentials import SHOPIFY_PREVIOUS_SECRET_VARIABLE, SHO
 from commerce_connector.reader import SetupError
 from commerce_connector.secret_box import Secret
 from commerce_connector.shopify_oauth import CLIENT_ID_VARIABLE, CallbackError, ShopifyApp
+from leaks import MARK, error_of
 
 SHOP = "acme.myshopify.com"
 APP = ShopifyApp("client", (Secret("MARKER-new"), Secret("MARKER-old")))
@@ -75,14 +75,10 @@ class AuthorizationAddressTest(unittest.TestCase):
 
 class CallbackTest(unittest.TestCase):
     def refused(self, address: Secret, text: str) -> None:
-        try:
-            shopify_oauth.code_from_callback(APP, SHOP, STATE, address)
-        except CallbackError as error:
-            shown = "".join(traceback.TracebackException.from_exception(error, capture_locals=True).format())
-            self.assertRegex(str(error), text)
-            self.assertNotIn("MARKER", shown)
-        else:
-            self.fail("the callback was accepted")
+        error, shown = error_of(lambda: shopify_oauth.code_from_callback(APP, SHOP, STATE, address))
+        self.assertIs(type(error), CallbackError, shown)
+        self.assertRegex(str(error), text)
+        self.assertNotIn(MARK, shown)
 
     def test_good_callback(self) -> None:
         for address in (
@@ -127,6 +123,9 @@ class CallbackTest(unittest.TestCase):
         self.refused(Secret(callback().reveal() + "&state=MARKER-state"), "twice")
         self.refused(Secret("https://[MARKER"), "cannot be read")
         self.refused(Secret(callback().reveal() + "&x=%ff"), "cannot be read")
+        # Bytes that are no UTF-8, as Python hides them in a text. In a value and in a name.
+        self.refused(Secret(callback().reveal() + "&x=\udcff"), "cannot be read")
+        self.refused(Secret(callback().reveal() + "&\udcff=x"), "cannot be read")
 
 
 class ScopeTest(unittest.TestCase):
@@ -145,9 +144,38 @@ class ShopifyAppTest(unittest.TestCase):
         self.assertEqual((app.client_id, [one.reveal() for one in app.secrets]), ("abc", ["new", "old"]))
         for name, value in ((CLIENT_ID_VARIABLE, ""), (CLIENT_ID_VARIABLE, "MARKER 1"), (SHOPIFY_SECRET_VARIABLE, "")):
             with mock.patch.dict(os.environ, good | {SHOPIFY_PREVIOUS_SECRET_VARIABLE: "", name: value}):
-                with self.assertRaisesRegex(db.SettingsError, name) as caught:
-                    ShopifyApp.from_environment()
-                self.assertNotIn("MARKER", str(caught.exception))
+                self.refused(name)
+
+    def refused(self, text: str) -> None:
+        error, shown = error_of(ShopifyApp.from_environment)
+        self.assertIs(type(error), db.SettingsError, shown)
+        self.assertRegex(str(error), text)
+        self.assertNotIn(MARK, shown)
+
+    def test_no_error_shows_a_secret_in_a_traceback(self) -> None:
+        good = {CLIENT_ID_VARIABLE: "abc", SHOPIFY_SECRET_VARIABLE: f"{MARK}1", SHOPIFY_PREVIOUS_SECRET_VARIABLE: ""}
+        undecodable = os.fsdecode(MARK.encode() + b"\xff")
+        for changes, text in (
+            ({SHOPIFY_SECRET_VARIABLE: f"{MARK}1\n"}, "white space"),
+            ({SHOPIFY_PREVIOUS_SECRET_VARIABLE: f" {MARK}2"}, "white space"),
+            ({SHOPIFY_SECRET_VARIABLE: undecodable}, "UTF-8"),
+            ({SHOPIFY_PREVIOUS_SECRET_VARIABLE: undecodable}, "UTF-8"),
+            ({SHOPIFY_SECRET_VARIABLE: "", SHOPIFY_PREVIOUS_SECRET_VARIABLE: f"{MARK}2"}, "is not"),
+            ({CLIENT_ID_VARIABLE: f"{MARK} typed here by mistake"}, CLIENT_ID_VARIABLE),
+        ):
+            with self.subTest(text=text), mock.patch.dict(os.environ, good | changes):
+                self.refused(text)
+
+    def test_other_settings_do_not_show_a_value(self) -> None:
+        undecodable = os.fsdecode(MARK.encode() + b"\xff")
+        for name, value, act in (
+            ("CONNECTOR_DB_APP_PASSWORD", undecodable, lambda: db.password(db.APP_ROLE)),
+            ("CONNECTOR_DB_PORT", MARK, db.port),
+        ):
+            with self.subTest(name=name), mock.patch.dict(os.environ, {name: value}):
+                error, shown = error_of(act)
+                self.assertIs(type(error), db.SettingsError)
+                self.assertNotIn(MARK, shown)
 
 
 if __name__ == "__main__":

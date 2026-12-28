@@ -44,11 +44,12 @@ class Settings:
     total: float = 25  # one call of the provider: the wait for the lock, the token request and the saving
     request: float = 10  # the token request
     save: float = 4  # kept free after the request, to store the answer
+    code: float = 5  # an authorization code works once, so it is not sent with less time than this
     connect_timeout: int = 3
     margin: float = 120  # a token that ends earlier than this counts as used up
 
     def __post_init__(self) -> None:
-        if min(self.total, self.request, self.save, self.connect_timeout) <= 0 or self.margin < 0:
+        if min(self.total, self.request, self.save, self.code, self.connect_timeout) <= 0 or self.margin < 0:
             raise ValueError("every time must be above zero")
         if self.total < self.connect_timeout + self.request + self.save:
             raise ValueError("total must cover connect_timeout + request + save")
@@ -75,7 +76,8 @@ class _Shop:
     status: str
     grant: str | None
     ciphertext: bytes | None
-    fresh: bool
+    fresh: bool  # not near its end
+    expired: bool
     now: datetime
 
 
@@ -141,7 +143,8 @@ class TokenProvider:
             # A key has no end, so it is missing or refused. Only a person can make another one.
             raise AccessError("the shop refuses its consumer key, or has none")
         stored = self._decrypt(tenant_id, shop_id, shop, "access_token")
-        if refused and refused.replacement and stored and _same(stored[0], refused.secret):
+        # An expired token is refused in any case, so this says nothing about the authorization.
+        if refused and refused.replacement and stored and not shop.expired and _same(stored[0], refused.secret):
             raise AccessError("the shop refuses the new token too")
         until = self._request_deadline(deadline)
         app = self._app()
@@ -185,6 +188,10 @@ class TokenProvider:
                 shop = self._load(conn, tenant_id, shop_id, any_status=True)
                 if shop.platform != "shopify":
                     raise SetupError("this is not a Shopify shop")
+                if grant == AUTHORIZATION_CODE and self._time_for_request(deadline) < min(
+                    self.settings.code, self.settings.request
+                ):
+                    raise TemporaryError("too little time was left to send the authorization code; try again")
                 token = fetch(shop, self._request_deadline(deadline))
                 missing = shopify_oauth.missing_scopes(token.scopes)
                 if missing:
@@ -270,11 +277,13 @@ class TokenProvider:
 
     def _request_deadline(self, deadline: float) -> float:
         """Never so late that the answer could not be saved."""
-        now = time.monotonic()
-        until = min(now + self.settings.request, deadline - self.settings.save)
-        if until <= now:
+        seconds = self._time_for_request(deadline)
+        if seconds <= 0:
             raise TemporaryError("no time is left for a token request")
-        return until
+        return time.monotonic() + seconds
+
+    def _time_for_request(self, deadline: float) -> float:
+        return min(self.settings.request, deadline - self.settings.save - time.monotonic())
 
     def _app(self) -> ShopifyApp:
         if self.app is None:
@@ -288,6 +297,7 @@ class TokenProvider:
             select s.platform, s.base_url, s.shop_key, s.status, s.access_grant, c.ciphertext,
                    c.id is not null
                        and (c.expires_at is null or c.expires_at > clock_timestamp() + make_interval(secs => %s)),
+                   coalesce(c.expires_at <= clock_timestamp(), false),
                    clock_timestamp()
             from shop s
             left join shop_credential c on c.tenant_id = s.tenant_id and c.shop_id = s.id
@@ -335,7 +345,8 @@ class TokenProvider:
         if shop.ciphertext is None:
             return []
         try:
-            packed = self.box.decrypt(shop.ciphertext, tenant_id, shop_id)
+            kind = credentials.SHOPIFY_TOKEN if shop.platform == "shopify" else credentials.WOOCOMMERCE_KEY
+            packed = self.box.decrypt(shop.ciphertext, tenant_id, shop_id, kind)
         except SecretBoxError as error:
             # Either our key list is wrong, which is no fault of the shop, or the row was changed. No new token
             # is requested, because that would hide it.

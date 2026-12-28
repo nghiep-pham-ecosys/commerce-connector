@@ -25,6 +25,7 @@ from commerce_connector.worker import Settings as WorkerSettings
 from commerce_connector.worker import Worker
 from fake_reader import order
 from fake_shopify import MARK, SCOPES, send
+from leaks import error_of
 from token_support import TokenTest, new_key
 
 DOMAIN = "acme.myshopify.com"
@@ -241,6 +242,26 @@ class LockTest(TokenTest):
             self.fails(TemporaryError, lambda: provider.get(self.acme, shop), "another process")
             self.assertLess(time.monotonic() - started, 6)
         self.assertEqual(self.fake.requests, [])
+
+    def test_code_is_not_sent_with_too_little_time(self) -> None:
+        """It works once: a request that is cut off would use it up. The provider keeps 5 s for it by default."""
+        shop, code = self.connected(), self.fake.new_code(DOMAIN)
+        own = self.add_shopify("own")
+        provider = self.new_provider(total=9, request=6, save=1, connect_timeout=2)
+        with ThreadPoolExecutor(2) as pool:
+            with self.connect() as holder, db.tenant_transaction(holder, self.acme):
+                credentials.lock(holder, shop)
+                credentials.lock(holder, own)
+                can_be_repeated = pool.submit(provider.authorize_own_store, self.acme, own)
+                late = pool.submit(error_of, lambda: provider.authorize_with_code(self.acme, shop, code))
+                self.wait_for(self.waiting_for_lock)
+                time.sleep(4)  # about 4 of the 9 s are left, 3 of them for the request
+            error, shown = late.result(20)
+        self.assertIs(type(error), TemporaryError, shown)
+        self.assertRegex(str(error), "too little time was left .* try again")
+        self.assertEqual((can_be_repeated.result(20), self.shop(shop)), ("active", "active"))
+        self.assertEqual(self.fake.grants(), ["client_credentials"], "the code was not sent")
+        self.assertEqual(self.provider.authorize_with_code(self.acme, shop, code), "active")
 
     def test_request_ends_early_enough_to_save_the_answer(self) -> None:
         shop = self.add_shopify()
@@ -479,6 +500,25 @@ class RefusedTokenTest(TokenTest):
                 self.assertEqual(self.fake.grants(), [grant])
                 self.assertEqual(self.shop(shop), "authorize_again")
 
+    def test_expired_replacement_is_not_a_final_refusal(self) -> None:
+        """A caller that keeps a replacement past its normal life gets a 401 that says nothing about the shop."""
+        for shop, grant in ((self.connected(), "refresh_token"), (self.add_shopify("own"), "client_credentials")):
+            with self.subTest(grant=grant):
+                kept = self.provider.replace(self.provider.get(self.acme, shop))
+                self.use_up(shop)
+                self.fake.requests.clear()
+                new = self.provider.replace(kept)
+                self.assertNotEqual(new.secret.reveal(), kept.secret.reveal())
+                self.assertEqual((self.fake.grants(), self.shop(shop)), ([grant], "active"))
+                self.fails(AccessError, lambda new=new: self.provider.replace(new), "new token too")
+
+    def test_refusal_near_the_end_of_the_life_is_final(self) -> None:
+        """The margin is for giving a token out. Until the real end a refusal counts."""
+        shop = self.connected()
+        kept = self.provider.replace(self.provider.get(self.acme, shop))
+        self.as_tenant(self.acme, "update shop_credential set expires_at = now() + interval '1 minute'")
+        self.fails(AccessError, lambda: self.provider.replace(kept), "new token too")
+
     def test_refusal_of_a_token_that_was_already_replaced(self) -> None:
         shop = self.connected()
         old = self.provider.get(self.acme, shop)
@@ -493,7 +533,8 @@ class RefusedTokenTest(TokenTest):
         shop = self.connected()
         old = replace(self.provider.get(self.acme, shop), replacement=True)
         self.provider.replace(replace(old, replacement=False))
-        self.use_up(shop)
+        # Too near its end to be given out, but not expired.
+        self.as_tenant(self.acme, "update shop_credential set expires_at = now() + interval '1 minute'")
         self.assertEqual(self.provider.replace(old).secret.reveal(), self.fake.newest(DOMAIN)["access_token"])
         self.assertEqual((self.fake.grants(), self.shop(shop)), (["refresh_token"] * 2, "active"))
 
@@ -617,6 +658,21 @@ class AtRestTest(TokenTest):
         self.assertIn(f"shop {second}: the stored credential cannot be used", self.log.getvalue())
         self.provider.authorize_with_code(self.acme, second, self.fake.new_code("acme-two.myshopify.com"))
         self.provider.get(self.acme, second)
+
+    def test_kinds_of_one_shop_cannot_be_swapped(self) -> None:
+        woo = self.add_shop(self.acme, "woo")
+        self.provider.authorize_woocommerce(self.acme, woo, Secret("k"), Secret("s"), Secret("hook"))
+        swap = """
+            update shop_credential c set ciphertext = o.ciphertext from shop_credential o
+            where c.shop_id = o.shop_id and c.kind <> o.kind
+        """
+        self.as_tenant(self.acme, swap)
+        self.fails(SetupError, lambda: self.provider.get(self.acme, woo), "decrypt")
+        with db.tenant_transaction(self.app, self.acme):
+            self.assertEqual(credentials.webhook_secrets(self.app, self.box, self.acme, woo), [])
+        self.assertEqual(self.log.getvalue().count("encrypted as another kind"), 2)
+        self.as_tenant(self.acme, swap)
+        self.assertEqual(self.provider.get(self.acme, woo).secret.reveal(), "s")
 
     def test_wrong_key_list_stops_no_shop(self) -> None:
         shop = self.connected()

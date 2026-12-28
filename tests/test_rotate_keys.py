@@ -52,9 +52,9 @@ class RotationTest(TokenTest):
         self.assertEqual(self.count(), {self.acme: 0, example: 0, empty: 0})
         rows = self.rows()
         self.assertEqual(len(rows), 7)
-        for shop, _, key_id, ciphertext in rows:
+        for shop, kind, key_id, ciphertext in rows:
             self.assertEqual(key_id, self.only_new.key_id)
-            self.assertIn(MARK, self.only_new.decrypt(ciphertext, shops[shop], shop).reveal())
+            self.assertIn(MARK, self.only_new.decrypt(ciphertext, shops[shop], shop, kind).reveal())
         provider = self.new_provider(self.only_new)
         self.fake.requests.clear()
         for shop, tenant in shops.items():
@@ -128,10 +128,9 @@ class RotationTest(TokenTest):
         newest = self.fake.newest(DOMAIN)
         self.assertEqual(token, newest["access_token"])
         self.assertEqual(self.count(), {self.acme: 0})
-        ((*_, ciphertext),) = self.rows()
-        stored = credentials.unpack(
-            self.only_new.decrypt(ciphertext, self.acme, shop), "access_token", "refresh_token"
-        )
+        ((_, kind, _, ciphertext),) = self.rows()
+        packed = self.only_new.decrypt(ciphertext, self.acme, shop, kind)
+        stored = credentials.unpack(packed, "access_token", "refresh_token")
         self.assertEqual([one.reveal() for one in stored], [newest["access_token"], newest["refresh_token"]])
 
     def test_shop_in_use_is_reported_and_the_others_go_on(self) -> None:
@@ -193,6 +192,29 @@ class RotationTest(TokenTest):
         self.assertRegex(code, "Keep the old keys")
         output, code = self.command()
         self.assertIn("3 rows changed, 0 unreadable, 0 shops in use", output)
-        self.assertIn("The old keys can be removed.", output)
+        old, new = self.box.key_id, self.both.key_id
+        self.assertIn(f"Keep key 1 (id {new})", output)
+        self.assertIn(f"Can be removed: key 2 (id {old}).", output)
         self.assertIsNone(code)
+        for key in (self.new, self.key):
+            self.assertNotIn(key.reveal(), output)
         self.assertRegex(self.command(keys="broken")[1], "cannot start")
+
+    def test_list_in_the_wrong_order_names_the_new_key_as_the_one_to_remove(self) -> None:
+        """Nothing changes and the count is zero, so only the ids show that the list is wrong."""
+        self.add_woo("one")
+        for arguments in ((), ("--count",)):
+            output, code = self.command(*arguments, keys=f"{self.key.reveal()},{self.new.reveal()}")
+            self.assertIn(f"Keep key 1 (id {self.box.key_id})", output)
+            self.assertIn(f"Can be removed: key 2 (id {self.only_new.key_id}).", output)
+            self.assertIsNone(code)
+
+    def test_one_key_means_nothing_can_be_removed(self) -> None:
+        self.add_woo("one")
+        one = self.key.reveal()
+        for keys, text in ((one, "only one key .* No key can be removed"), (f"{one},{one}", "same key .* must stay")):
+            output, code = self.command(keys=keys)
+            self.assertIn(f"(id {self.box.key_id})", output)
+            self.assertNotIn("an be removed: ", output)
+            self.assertRegex(output, text)
+            self.assertIsNone(code)

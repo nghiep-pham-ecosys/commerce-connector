@@ -26,6 +26,7 @@ from werkzeug.exceptions import HTTPException
 from commerce_connector import db
 from commerce_connector.credentials import (
     SHOPIFY_SECRET_VARIABLE,
+    WEBHOOK_SECRET,
     shopify_secrets_from_environment,
     webhook_secrets,
 )
@@ -219,7 +220,7 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
     app.config["MAX_CONTENT_LENGTH"] = MAX_BODY_BYTES
     # Stands in for the shop that an unknown WooCommerce key does not have.
     decoy = (uuid4(), uuid4())
-    decoy_ciphertext = box.encrypt(Secret(uuid4().hex + uuid4().hex), *decoy)
+    decoy_ciphertext = box.encrypt(Secret(uuid4().hex + uuid4().hex), *decoy, WEBHOOK_SECRET)
 
     def connect() -> psycopg.Connection:
         return db.connect(
@@ -263,7 +264,7 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
             tenant_id, shop_id = found or decoy
             with db.tenant_transaction(conn, tenant_id):
                 secrets = webhook_secrets(conn, box, tenant_id, shop_id)
-            secrets = secrets or [box.decrypt(decoy_ciphertext, *decoy)]
+            secrets = secrets or [box.decrypt(decoy_ciphertext, *decoy, WEBHOOK_SECRET)]
             valid = signature_is_valid(body, request.headers.get("X-WC-Webhook-Signature"), secrets)
             if not found or not valid:
                 abort(401, "The signature is missing or wrong.")

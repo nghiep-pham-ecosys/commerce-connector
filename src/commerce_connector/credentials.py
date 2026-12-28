@@ -53,7 +53,7 @@ def store(
         on conflict (tenant_id, shop_id, kind) do update
         set ciphertext = excluded.ciphertext, key_id = excluded.key_id, expires_at = excluded.expires_at
         """,
-        (tenant_id, shop_id, kind, box.encrypt(secret, tenant_id, shop_id), box.key_id, expires_at),
+        (tenant_id, shop_id, kind, box.encrypt(secret, tenant_id, shop_id, kind), box.key_id, expires_at),
     )
 
 
@@ -102,7 +102,7 @@ def webhook_secrets(conn: psycopg.Connection, box: SecretBox, tenant_id: UUID, s
     secrets = []
     for kind, key_id, ciphertext in rows:
         try:
-            secrets.append(box.decrypt(ciphertext, tenant_id, shop_id))
+            secrets.append(box.decrypt(ciphertext, tenant_id, shop_id, kind))
         except SecretBoxError as error:
             # One bad row must not block the other one. An operator has to see it.
             logger.error("shop %s: %s (key id %s) cannot be used: %s", shop_id, kind, key_id, error)
@@ -111,11 +111,12 @@ def webhook_secrets(conn: psycopg.Connection, box: SecretBox, tenant_id: UUID, s
 
 def shopify_secrets_from_environment() -> list[Secret]:
     names = (SHOPIFY_SECRET_VARIABLE, SHOPIFY_PREVIOUS_SECRET_VARIABLE)
-    values = [db.text_setting(name) for name in names]
-    for name, value in zip(names, values, strict=True):
-        if value != value.strip():
+    for name in names:
+        # Nothing here keeps the plain value in a variable: a traceback from here could show it.
+        if db.text_setting(name) != db.text_setting(name).strip():
             # Often a line end from copying. Every signature would be wrong, and nothing would say why.
             raise db.SettingsError(f"{name} starts or ends with white space.")
-    if values[1] and not values[0]:
+    secrets = [Secret(db.text_setting(name)) if db.text_setting(name) else None for name in names]
+    if secrets[1] and not secrets[0]:
         raise db.SettingsError(f"{SHOPIFY_PREVIOUS_SECRET_VARIABLE} is set, but {SHOPIFY_SECRET_VARIABLE} is not.")
-    return [Secret(value) for value in values if value]
+    return [secret for secret in secrets if secret]

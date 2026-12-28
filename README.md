@@ -228,8 +228,10 @@ just connect woocommerce --tenant <tenant-id> --url https://shop.example.com
 
 1. Make a new key and put it in front: `CONNECTOR_ENCRYPTION_KEYS="<new-key>,<old-key>"`. Restart **every** process.
 2. Run `just rotate-keys`. It can be stopped and started again.
-3. Remove the old key only when the job ends with "The old keys can be removed." Until then it says which rows still
-   need it. `just rotate-keys --count` only counts.
+3. The job ends with "Keep key 1 (id ...)" and "Can be removed: key 2 (id ...)". Remove a key only when it is named
+   there. Before you do, check that key 1 is the new one: with the list in the wrong order, nothing changes and the
+   **new** key is named for removal. With one key in the list, nothing can be removed. While some rows still need an
+   old key, the job says so and names no key. `just rotate-keys --count` only counts.
 
 When you change the client secret of the Shopify app, set the new one and keep the old one as
 `CONNECTOR_SHOPIFY_CLIENT_SECRET_PREVIOUS`. A token

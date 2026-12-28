@@ -156,13 +156,16 @@ Rules for the authorization code grant:
   ([source](https://shopify.dev/docs/apps/build/authentication-authorization/implement-token-exchange#refresh-an-expiring-offline-token)).
   The shop gets the status `authorize_again` and is reported. It is not retried. Its events wait
   ([ADR 0002](0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
+- The code is sent only if at least 5 s are left for the request. After a long wait for the lock the call ends before
+  it sends anything, and the code can be used again.
 - An authorization code works once. If the answer to it is lost, the shop must be authorised again, because the lost
   pair has [retired the stored one](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#offline-access-tokens).
 - A shop that sends no token request for 90 days, for example because it is paused, must be authorised again.
 
 **What the clients see.** `get` returns a valid credential. `replace` reports that one was refused, and gives another:
 the newer one if there is one, else the result of one token request. If that one is refused too, the shop becomes
-`authorize_again`. So a refused token never leads to a loop. A WooCommerce key does not expire; a refused one stops the
+`authorize_again`. So a refused token never leads to a loop. This holds only until the token expires: a refusal after
+that says nothing about the authorization, and leads to a new token. A WooCommerce key does not expire; a refused one stops the
 shop at once.
 
 | Answer to a token request | Meaning |
@@ -205,14 +208,20 @@ review by Shopify. v0.1.0 does not go there.
 ### 5. Secrets at rest
 
 - Tokens, consumer keys and webhook secrets are encrypted in the application, before they reach Postgres.
-- The encrypted text also holds the tenant id and shop id. They are checked after decryption, so a value copied to
-  another row is refused.
+- The encrypted text also holds the tenant id, the shop id and the kind of the secret. They are checked after
+  decryption, so a value copied to another row is refused, also to another row of the same shop. A secret that changes
+  its kind must be encrypted again.
+- The kind was added on 2026-12-28, before any real data existed. Text from before that has no kind and is refused.
+  There is no path that still reads it: a local test shop must be connected again.
 - The key list comes from the environment. The first key encrypts, all keys decrypt. Each row stores a short id of its
   key, never the key.
 - Rotation has a fixed order. First every process gets the list with the new key in front. Then a job takes the list
   of all shops, sets the tenant for each one, takes the shop's token lock and encrypts its rows again. The lock stops
   the job from writing an old pair over a new one. The old key is removed only after a count per tenant shows that no
   row uses it.
+- The job cannot know which key is the new one. With the list in the wrong order it changes nothing and counts zero. So
+  it ends with the place and the id of the key to keep and of each key that can go, and a person compares them. With
+  one key in the list it says that nothing can be removed.
 - The job also locks the rows of the shop, because a webhook secret can be stored without the token lock. Each shop is
   one transaction, so the job can stop and start again at any point. A row that no key decrypts is reported and left as
   it is, and the other shops go on. The count then stays above zero, so the old key stays too.
@@ -221,7 +230,9 @@ review by Shopify. v0.1.0 does not go there.
 - The Shopify client secret belongs to the app, not to a shop. It stays in the environment and never enters the database.
 - A database dump alone does not reveal a token. A stolen machine with both the key and the database does.
 - A lost key means that every shop must connect again. No orders are lost.
-- Secret values have a type whose text form is masked, so a log line or an error cannot print them.
+- Secret values have a type whose text form is masked, so a log line or an error cannot print them. A function that has
+  to hold the plain text returns a problem instead of raising it. So the traceback of an error that the connector raises
+  holds no secret, not even in a local variable.
 
 ## Rejected options
 

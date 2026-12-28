@@ -53,12 +53,17 @@ def ask_without_echo(prompt: str) -> str:
 
 def read_secret(variable: str, prompt: str, ask: Ask) -> Secret | None:
     """From the environment, or typed in. None if it is empty."""
-    value = os.environ.get(variable) or ask(f"{prompt} (hidden): ")
-    try:
-        value.encode()
-    except UnicodeEncodeError:
-        raise ConnectError(f"{variable} holds bytes that are not valid UTF-8") from None
-    return Secret(value.strip()) if value.strip() else None
+    # The plain value stays in _as_secret, so a traceback from here cannot show it.
+    secret, is_text = _as_secret(os.environ.get(variable) or ask(f"{prompt} (hidden): "))
+    if not is_text:
+        raise ConnectError(f"{variable} holds bytes that are not valid UTF-8")
+    return secret
+
+
+def _as_secret(value: str) -> tuple[Secret | None, bool]:
+    if not db.is_text(value):
+        return None, False
+    return (Secret(value.strip()) if value.strip() else None), True
 
 
 def woocommerce_address(url: str) -> str:
@@ -156,6 +161,12 @@ def _label(text: str) -> str:
     return text
 
 
+def _redirect_uri(text: str) -> str:
+    if not db.is_text(text):
+        raise argparse.ArgumentTypeError("the address holds bytes that are not valid UTF-8")
+    return text
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     parser = argparse.ArgumentParser(prog="connect", description="Connect a shop, or authorise it again.")
@@ -170,7 +181,9 @@ def main() -> None:
         else:
             command.add_argument("--shop", required=True, help="<name>.myshopify.com")
         if name == "authorize":
-            command.add_argument("--redirect-uri", required=True, help="exactly as set in the Shopify app")
+            command.add_argument(
+                "--redirect-uri", type=_redirect_uri, required=True, help="exactly as set in the Shopify app"
+            )
     arguments = parser.parse_args()
     owner = {"tenant_id": arguments.tenant, "new_tenant": arguments.new_tenant}
     shop_key = None

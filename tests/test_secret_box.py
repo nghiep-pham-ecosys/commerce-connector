@@ -12,6 +12,7 @@ from uuid import uuid4
 from cryptography.fernet import Fernet
 
 from commerce_connector.secret_box import KEYS_VARIABLE, Secret, SecretBox, SecretBoxError
+from leaks import MARK, error_of
 
 
 def new_key() -> Secret:
@@ -42,7 +43,7 @@ class SecretTest(unittest.TestCase):
 
 class SecretBoxTest(unittest.TestCase):
     def setUp(self) -> None:
-        self.shop = (uuid4(), uuid4())
+        self.shop = (uuid4(), uuid4(), "webhook_secret")
         self.secret = Secret(secrets.token_hex(16))
 
     def test_round_trip(self) -> None:
@@ -68,10 +69,32 @@ class SecretBoxTest(unittest.TestCase):
     def test_ciphertext_of_another_shop_or_tenant_is_refused(self) -> None:
         box = SecretBox([new_key()])
         ciphertext = box.encrypt(self.secret, *self.shop)
-        for other in ((self.shop[0], uuid4()), (uuid4(), self.shop[1])):
+        tenant, shop, kind = self.shop
+        for other in ((tenant, uuid4(), kind), (uuid4(), shop, kind)):
             with self.assertRaisesRegex(SecretBoxError, "another shop") as caught:
                 box.decrypt(ciphertext, *other)
             self.assertNotIn(self.secret.reveal(), str(caught.exception))
+
+    def test_ciphertext_of_another_kind_is_refused(self) -> None:
+        box = SecretBox([new_key()])
+        ciphertext = box.encrypt(self.secret, *self.shop)
+        with self.assertRaisesRegex(SecretBoxError, "another kind"):
+            box.decrypt(ciphertext, *self.shop[:2], "webhook_secret_previous")
+
+    def test_no_error_shows_a_secret_in_a_traceback(self) -> None:
+        box = SecretBox([new_key()])
+        ciphertext = box.encrypt(Secret(f"{MARK}-secret"), *self.shop)
+        tenant, shop, kind = self.shop
+        for other in ((tenant, uuid4(), kind), (tenant, shop, "shopify_token")):
+            error, shown = error_of(lambda other=other: box.decrypt(ciphertext, *other))
+            self.assertIs(type(error), SecretBoxError)
+            self.assertNotIn(MARK, shown)
+        good = new_key().reveal()
+        with mock.patch.dict(os.environ, {KEYS_VARIABLE: f"{good},{MARK}-broken-key"}):
+            error, shown = error_of(SecretBox.from_environment)
+        self.assertRegex(str(error), "encryption key 2")
+        self.assertNotIn(MARK, shown)
+        self.assertNotIn(good, shown)
 
     def test_changed_ciphertext_is_refused(self) -> None:
         box = SecretBox([new_key()])
@@ -82,10 +105,12 @@ class SecretBoxTest(unittest.TestCase):
 
     def test_content_of_another_form_is_refused(self) -> None:
         key = new_key()
-        tenant, shop = map(str, self.shop)
+        tenant, shop, kind = map(str, self.shop)
         contents = [b"", b"\xff", b"{}", b"[]", b"null", b'"text"', json.dumps({"tenant_id": tenant}).encode()]
         for value in (None, "", 5, []):
-            contents.append(json.dumps({"tenant_id": tenant, "shop_id": shop, "secret": value}).encode())
+            contents.append(json.dumps({"tenant_id": tenant, "shop_id": shop, "kind": kind, "secret": value}).encode())
+        # The form from before the kind was part of it. There is no way to read it on purpose.
+        contents.append(json.dumps({"tenant_id": tenant, "shop_id": shop, "secret": "x"}).encode())
         for content in contents:
             with self.subTest(content=content), self.assertRaisesRegex(SecretBoxError, "decrypted content"):
                 SecretBox([key]).decrypt(Fernet(key.reveal()).encrypt(content), *self.shop)

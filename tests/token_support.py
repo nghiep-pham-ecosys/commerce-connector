@@ -7,7 +7,6 @@ import select
 import subprocess
 import sys
 import time
-import traceback
 from collections.abc import Callable
 from pathlib import Path
 from uuid import UUID
@@ -19,6 +18,7 @@ from commerce_connector.credentials import SHOPIFY_SECRET_VARIABLE
 from commerce_connector.secret_box import KEYS_VARIABLE, Secret, SecretBox
 from commerce_connector.shopify_oauth import CLIENT_ID_VARIABLE
 from fake_shopify import MARK, FakeShopify
+from leaks import error_of
 from support import MigratedDatabaseTest
 
 
@@ -57,16 +57,12 @@ class TokenTest(MigratedDatabaseTest):
 
     def fails(self, kind: type[Exception], act: Callable[[], object], text: str = "") -> Exception:
         """The call raises exactly this class, and its traceback shows no secret, not even in local variables."""
-        try:
-            act()
-        except Exception as error:
-            shown = "".join(traceback.TracebackException.from_exception(error, capture_locals=True).format())
-            self.assertNotIn(MARK, shown + str(error) + repr(error))
-            self.assertIs(type(error), kind, shown)
-            if text:
-                self.assertRegex(str(error), text)
-            return error
-        self.fail(f"{kind.__name__} was not raised")
+        error, shown = error_of(act)
+        self.assertNotIn(MARK, shown)
+        self.assertIs(type(error), kind, shown)
+        if text:
+            self.assertRegex(str(error), text)
+        return error
 
     def add_shopify(self, name: str = "acme", grant: str | None = "client_credentials", tenant: UUID | None = None):
         tenant = tenant or self.acme

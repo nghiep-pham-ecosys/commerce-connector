@@ -20,7 +20,7 @@ from commerce_connector.connect import (
 )
 from commerce_connector.credentials import SHOPIFY_SECRET_VARIABLE
 from commerce_connector.reader import AccessError, SetupError
-from commerce_connector.secret_box import KEYS_VARIABLE, Secret
+from commerce_connector.secret_box import KEYS_VARIABLE
 from commerce_connector.shopify_oauth import CLIENT_ID_VARIABLE, CallbackError
 from fake_shopify import MARK, SCOPES
 from test_shopify_oauth import sign
@@ -301,10 +301,16 @@ class CommandTest(TokenTest):
         self.assertEqual(self.provider.get(self.acme, shop).secret.reveal(), f"cs_{MARK}")
 
     def test_unusual_secret(self) -> None:
-        with mock.patch.dict(os.environ, {CONSUMER_KEY_VARIABLE: os.fsdecode(b"ck_\xff")}):
+        with mock.patch.dict(os.environ, {CONSUMER_KEY_VARIABLE: os.fsdecode(f"ck_{MARK}".encode() + b"\xff")}):
             self.fails(
                 ConnectError,
                 lambda: connect.connect_woocommerce(self.provider, "https://a.example.com", never, tenant_id=self.acme),
                 CONSUMER_KEY_VARIABLE,
             )
-        self.assertEqual(repr(Secret("x")), "Secret(****)")
+        self.assertEqual(self.as_tenant(self.acme, "select id from shop"), [])
+
+    def test_unusual_redirect_address(self) -> None:
+        shop = ("authorize", "--tenant", str(self.acme), "--shop", DOMAIN)
+        output, code = self.run_command(*shop, "--redirect-uri", os.fsdecode(b"https://\xff"))
+        self.assertEqual(code, 2)
+        self.assertIn("not valid UTF-8", output)

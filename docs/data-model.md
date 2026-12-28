@@ -224,8 +224,9 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
 | `shopify_token` | the access token and, for an authorization code, its refresh token |
 | `woocommerce_key` | the consumer key and the consumer secret |
 
-A shop has at most one row per kind. The encrypted text also holds the tenant and the shop. `access_grant` is
-`client_credentials`, `authorization_code` or `key_pair`. How they are used:
+A shop has at most one row per kind. The encrypted text also holds the tenant, the shop and the kind, so
+no row can be renamed to another kind without encrypting it again. `access_grant` is `client_credentials`,
+`authorization_code` or `key_pair`. How they are used:
 [ADR 0001](adr/0001-stack-and-tenancy.md#4-tokens-one-provider-per-shop).
 
 ## What happened to an event

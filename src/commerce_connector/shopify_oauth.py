@@ -51,12 +51,13 @@ class ShopifyApp:
 
     @classmethod
     def from_environment(cls) -> "ShopifyApp":
-        client_id, secrets = db.text_setting(CLIENT_ID_VARIABLE), shopify_secrets_from_environment()
-        if not CLIENT_ID.fullmatch(client_id):
+        secrets = shopify_secrets_from_environment()
+        # No local variable: somebody may have put the secret there.
+        if not CLIENT_ID.fullmatch(db.text_setting(CLIENT_ID_VARIABLE)):
             raise db.SettingsError(f"Set {CLIENT_ID_VARIABLE} to the client id of the Shopify app.")
         if not secrets:
             raise db.SettingsError(f"Set {SHOPIFY_SECRET_VARIABLE} to the client secret of the Shopify app.")
-        return cls(client_id, tuple(secrets))
+        return cls(db.text_setting(CLIENT_ID_VARIABLE), tuple(secrets))
 
 
 @dataclass(frozen=True)
@@ -102,6 +103,7 @@ def code_from_callback(app: ShopifyApp, shop: str, state: Secret, address: Secre
 def _callback_values(app: ShopifyApp, shop: str, state: Secret, address: Secret) -> tuple[Secret | None, str]:
     # Returns the problem instead of raising it, so that no traceback starts where the code is plain text.
     try:
+        address.reveal().encode()  # bytes that are no UTF-8 would only fail further down
         pairs = parse_qsl(urlsplit(address.reveal()).query, keep_blank_values=True, errors="strict")
     except ValueError:
         return None, "the address cannot be read"

@@ -32,20 +32,31 @@ class SettingsError(RuntimeError):
 
 def text_setting(variable: str, default: str = "") -> str:
     """Read a variable. Empty counts as not set."""
-    value = os.environ.get(variable) or default
+    # The value can be a secret, so it is in no local variable of a function that raises.
+    if not is_text(os.environ.get(variable) or default):
+        # Python hides such bytes in the text. They would only fail later, inside a request.
+        raise SettingsError(f"{variable} holds bytes that are not valid UTF-8.")
+    return os.environ.get(variable) or default
+
+
+def is_text(value: str) -> bool:
     try:
         value.encode()
     except UnicodeEncodeError:
-        # Python hides such bytes in the text. They would only fail later, inside a request.
-        raise SettingsError(f"{variable} holds bytes that are not valid UTF-8.") from None
-    return value
+        return False
+    return True
 
 
 def port_setting(variable: str, default: int) -> int:
-    value = text_setting(variable, str(default))
-    if not (value.isascii() and value.isdigit() and 1 <= int(value[:6]) <= 65535):
+    port = _port(text_setting(variable, str(default)))
+    if port is None:
         raise SettingsError(f"{variable} must be a port number from 1 to 65535.")
-    return int(value)
+    return port
+
+
+def _port(value: str) -> int | None:
+    good = value.isascii() and value.isdigit() and 1 <= int(value[:6]) <= 65535
+    return int(value) if good else None
 
 
 def host() -> str:

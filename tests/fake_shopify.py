@@ -27,8 +27,8 @@ from cryptography.x509.oid import NameOID
 from commerce_connector.platform_http import PlatformHttp
 from commerce_connector.secret_box import Secret
 from commerce_connector.shopify_oauth import ShopifyApp
+from leaks import MARK
 
-MARK = "MARKER"
 SCOPES = "read_orders,read_products,read_inventory"
 
 
