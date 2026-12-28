@@ -1,7 +1,8 @@
 # Common data model
 
-Status: **partly built**. The eight tables of [#2] exist
-([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)). The other tables and all mappers are
+Status: **partly built**. The eight tables of [#2]
+([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential` for webhook secrets
+([migration](../src/commerce_connector/migrations/0003_shop_credential.sql)) exist. The other tables and all mappers are
 planned. Platform links were checked on 2026-12-28.
 
 ## Tables
@@ -43,7 +44,7 @@ erDiagram
         uuid id PK
         uuid tenant_id FK
         uuid shop_id FK
-        text kind
+        text kind "webhook secret, current or previous; tokens later"
         bytea ciphertext
         text key_id "which key encrypted it"
         timestamptz expires_at

@@ -16,6 +16,7 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 | `just ci` | everything CI runs: all tests, actionlint, gitleaks. Starts Postgres and leaves it running |
 | `just db-up`, `just db-down` | start and stop Postgres on `127.0.0.1:55440`; the volume stays |
 | `just db-migrate` | create the roles and the development database, apply the migrations |
+| `just intake` | start the webhook intake on `127.0.0.1:8080`; needs the variables in the README |
 | `just test` | all tests (`unittest`, files `tests/test_*.py`); fails without Postgres |
 
 ## Database rules

@@ -1,6 +1,7 @@
 # ADR 0002: Webhook intake and reconciliation
 
-- **Status:** Accepted as a design. Only the event table and the claim function of section 3 exist
+- **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
+  and the event table and the claim function of section 3
   ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2)). Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
@@ -61,7 +62,20 @@ The price is one API call per event. The cost budget of the shop limits it (sect
   A valid Shopify signature for an unknown shop gives 404. None of these stores anything.
 - The event is committed first, then the answer is 200. If the database is down, the answer is 503. Shopify sends the
   event again; for WooCommerce, reconciliation finds the change.
-- Bodies are never logged. The size of a body is limited.
+- Bodies are never logged. The size of a body is limited to 5 MiB, our own number. A larger one gets a 413.
+- **After the signature.** A missing or malformed header, or a signed body that is not a JSON object with a usable id
+  and time, gives 400 and stores nothing. The 401 stays reserved for signatures.
+- **Shop that is not active.** Its events are stored and answered with 200, because they wait for the worker
+  (section 3).
+- **Topic that is not supported.** It gets a 200 and stores nothing, because an error would make the platform repeat it,
+  or disable the webhook, without any gain. This also holds for the Shopify privacy topics: they must be built before
+  a real merchant's shop is connected, or a 200 would confirm a request that nobody handles.
+- **Stored secret that cannot be decrypted.** It counts as no match, so the answer is 401 and an error is logged. A
+  different answer would show that the key exists.
+- **Time to answer.** An unknown WooCommerce key takes the same steps as a known one: the same queries, one decryption
+  and one HMAC with a random secret. Small differences stay, for example when a rotation has two secrets to check.
+  This is accepted, because the key is long and random and the signature is still needed.
+- **Slow database.** The intake waits 2 s for a connection and 2 s for a statement, then answers 503.
 - WooCommerce sends a ping without a signature when a webhook is created
   ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php),
   `deliver_ping`). It gets a 401 like any unsigned request. WooCommerce then

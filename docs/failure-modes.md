@@ -10,6 +10,10 @@ not proven. Each issue updates its own rows, and [#9] checks that none is left.
 The claim function already covers the database part of F19, F20, F37 and F38
 ([tests](../tests/test_router_functions.py)). These rows stay "planned" until the worker exists.
 
+The intake already covers its part of F04, F05 and F26: [secrets are masked](../tests/test_secret_box.py), a webhook
+secret that was copied to another shop is refused, and personal data in a body reaches no table and no log
+([tests](../tests/test_intake.py)). These rows stay "planned" until the tokens and the mappers exist.
+
 ## Tenants and secrets
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
@@ -29,14 +33,14 @@ The claim function already covers the database part of F19, F20, F37 and F38
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
 |---|---|---|---|---|---|
-| F09 | The body was changed or the secret is wrong | False events enter | Signature over the raw bytes, constant-time compare, 401 | [#3] | planned |
-| F10 | The secret is being rotated | Good events are refused | The old and the new secret are both accepted | [#3] | planned |
+| F09 | The body was changed or the secret is wrong | False events enter | Signature over the raw bytes, constant-time compare, 401 | [#3] | [tested](../tests/test_intake.py) (`SignatureTest`) |
+| F10 | The secret is being rotated | Good events are refused | The old and the new secret are both accepted | [#3] | [tested](../tests/test_intake.py) (`SignatureTest`) |
 | F11 | A valid body comes with a forged shop or topic header | An event is stored for the wrong shop | The event only causes a read with that shop's own token; a delete needs a read as proof, and an order outside the visible window is never marked as gone | [#4] | planned |
-| F12 | The same delivery comes twice | Double work | Unique delivery key; the second one gets 200 and stores nothing | [#3] | planned |
-| F13 | Two WooCommerce orders share one delivery id | The second event is dropped as a duplicate | The key also holds the resource id and the modified time | [#3] | planned |
-| F14 | The sender's time limit passes | The delivery counts as failed | The intake stores and answers; all other work comes later | [#3] | planned |
-| F15 | The database is down during a delivery | The event is lost | 503, never a false 200; Shopify sends again, reconciliation covers WooCommerce | [#3] | planned |
-| F36 | A WooCommerce delete event has no modified time | The insert fails, or duplicates are not caught | The fixed text `none` stands in the key | [#3] | planned |
+| F12 | The same delivery comes twice | Double work | Unique delivery key; the second one gets 200 and stores nothing | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
+| F13 | Two WooCommerce orders share one delivery id | The second event is dropped as a duplicate | The key also holds the resource id and the modified time | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
+| F14 | The sender's time limit passes | The delivery counts as failed | The intake stores and answers; all other work comes later | [#3] | [tested](../tests/test_intake.py) (`NoProcessingTest`) |
+| F15 | The database is down during a delivery | The event is lost | 503, never a false 200; Shopify sends again, reconciliation covers WooCommerce | [#3] | [tested](../tests/test_intake.py) (`DatabaseFailureTest`) |
+| F36 | A WooCommerce delete event has no modified time | The insert fails, or duplicates are not caught | The fixed text `none` stands in the key | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
 
 ## Worker
 

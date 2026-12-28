@@ -8,7 +8,7 @@ stack:
   - python 3.12
   - postgres 18
   - psycopg 3
-  - flask (planned)
+  - flask
   - docker compose
   - github actions
   - uv
