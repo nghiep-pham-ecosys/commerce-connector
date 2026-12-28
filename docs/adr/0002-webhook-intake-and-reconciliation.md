@@ -1,8 +1,9 @@
 # ADR 0002: Webhook intake and reconciliation
 
 - **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
-  and the event table and the claim function of section 3
-  ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2)). Everything else is planned.
+  and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
+  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4)), which has only a fake reader until
+  [#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6). Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -116,28 +117,97 @@ the source. A repeated delivery gets a 200 and changes nothing.
    The claim skips shops that are not active, so the events of a paused shop wait and lose no try. It never waits for
    another worker: if the shop row is locked, `last_claimed_at` is left alone. A transaction that updates a shop row
    must therefore stay short and never span an HTTP call: while the row is locked, the turns between shops do not work.
-2. **Read.** The worker asks the platform for the resource. No database transaction is open during this call.
+2. **Read.** The worker asks the platform for the resource. No database connection is open during this call.
 3. **Apply.** One transaction closes the event and writes the common model.
 
+The claim and the apply each use a new connection with the client-side deadline of section 2, here 10 s. A database that
+is away or silent therefore cannot hang the worker. The loop logs the class of the error, waits and asks again.
+An empty claim never ends the loop, because it does not prove an empty queue.
+
 **Lease and token.** Every status change by a worker (done, retry, wait, dead) requires the current claim token. If
-another worker took the event, the whole transaction is rolled back. The lease is longer than the total HTTP timeout.
-If the process stops at any point, the lease ends and the event is claimed again.
+another worker took the event, the whole transaction is rolled back, with its changes to the model. If the process
+stops at any point, the lease ends and the event is claimed again.
+
+- The lease (120 s) must be longer than the deadline of the claim, the total read timeout and the deadline of the apply
+  together (10 + 30 + 10 s). The settings refuse any other combination.
+- The worker cannot interrupt a read. The reader gets the total timeout and must keep it. A reader that takes longer
+  loses the lease, not the data.
+- If a worker freezes inside a transaction, Postgres ends that transaction after 10 s and frees its locks
+  (`idle_in_transaction_session_timeout`).
 
 **Newer state only.** A row is replaced only if the new state is not older. The order is: source modified time, then
-`fetched_at`, the time when our read started, taken from the database clock. The second value decides when two edits
+`read_number`, which says which of our reads started later. The second value decides when two edits
 share one second or a change does not move the source time. Two reads that overlap can then keep the older stock value
 until the next comparison. This is accepted.
 
+**The number of a read.** Every read takes one number from the Postgres sequence `read_number_seq`, and commits it,
+before the platform is asked. The clock of the server cannot order reads, because it can step back by a second or two.
+A delete that was read just after such a step would then count as older, and the order would stay live.
+
+- `fetched_at` is still stored, for people and for the visible window. It decides no order, and there a second or two
+  does not matter. Leases and waits use the clock too; a step only makes them a little longer or shorter.
+- The sequence has no cache. With one, each session would keep numbers of its own, and they would no longer follow the
+  time. Gaps are harmless.
+- Row level security does not cover sequences. The application may take a number (`USAGE`) but not set the sequence
+  back. Tenants share it, so a number shows how many reads all tenants made. It is not shown to a tenant.
+- Rows from before the number have 0, so every new read counts as later. The migration sets this with a column default,
+  because the forced policies hide all rows from an `UPDATE` of the owner. The default is then dropped, so a writer that
+  forgets the number fails.
+- A copy of the database must bring the sequence along, as `pg_dump` does. If the sequence starts again below the stored
+  numbers, new reads lose against old rows.
+- **What the number does not solve.** It says when a read was announced, not when the platform looked. A worker can take
+  its number, stand still, and ask later than a worker with a higher number. If the source times are equal, its newer
+  answer then loses. The next event or the comparison repairs that. The other direction is safe: a read with a higher
+  number never started before the number was taken.
+
 - The check and the write are one conditional upsert, or one step under a lock on the parent row. A separate read and
-  write would lose updates.
-- Marking a row as gone follows the same order and sets `fetched_at`. An empty read has no source time, so only
-  `fetched_at` counts. Otherwise a slow older read brings a deleted order back.
+  write would lose updates. If two workers insert the same new order, the second one waits inside the upsert and then
+  compares with the row of the first.
+- Two equal pairs keep the stored row.
+- A row that is gone comes back only through a read with a higher number than the one that found it gone, whatever the
+  source times say.
+- Marking a row as gone follows the same order and sets `read_number`. An empty read has no source time, so only the
+  number counts. Otherwise a slow older read brings a deleted order back.
 - If the read returns an older source time than the event had, the read was stale. The event is retried, not closed.
+  Whole seconds are compared. For stock, the level at the location of the event is compared; if it is no longer listed,
+  there is nothing to compare. A stale state is still a real one, so it is stored if it is newer than the copy. If it
+  stays stale until the last try, the event goes to the dead-letter list as `stale_read`. The copy then holds the best
+  state that the platform gave, and somebody can see that a newer one was promised. One case is not retried: if the
+  copy already holds a live row with the source time of the event or a later one, the change is known and the event is
+  closed, for an order or a product as `older`. This does not hold for a delete event, which a live row cannot know.
 - Only reconciliation may go against this order, in one case (section 4).
 
 **Parent and children.** They are written as one set, and only if the parent's new state wins. Order lines are
 replaced as a set. Variants, and stock levels of an item, that are missing from a complete read get `gone_at`. A
-partial or paged list of children never counts as complete.
+partial or paged list of children never counts as complete: what it lists is stored, nothing is removed, and the event
+is closed as `applied_partly`. Stock has one exception: a partial list without the location of the event says nothing
+about the event, so the event is retried as `partial_read`. The reader gets that location and must return its level or a
+complete list. For a location that was disconnected, only a complete list will do. If a product is gone, its variants are gone too. Its stock levels are not touched; their
+own events and the full comparison do that.
+
+A variant can move to another product. The two products have no common lock and their source times do not compare. So a
+product takes a variant from another one only with a higher read number. If the other product holds it live from a later
+read, it stays there. If a later read of the other product found it gone, it was removed or has just moved to us, and no
+row can tell; the event is retried as `overlapping_read`.
+
+**Stock has no parent row.** The writers of one item take turns on a transaction-level advisory lock on shop and item.
+Each level then follows the usual order with its own source time. Reconciliation must take the same lock.
+
+**When no row can remember a read.** An empty read of a resource that is not stored leaves nothing behind. A slower read
+that started earlier could then insert the row and bring a deleted order to life. So the worker does not guess:
+
+- A delete event with an empty read and no stored row is retried as `overlapping_read` while a read of the same
+  resource with a lower number is open: another event that is claimed. A read with a higher number started later and
+  cannot bring old news. A claimed event without a visible number counts as lower, because its number may not be
+  committed yet.
+- The same holds for a complete stock read without any level, if no level is stored.
+- A stock read that is older than a stored level of the item, and lists a location that is not stored, is retried too.
+  The newer read may have found that location gone.
+
+**What reconciliation must do** ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)). It takes one
+number from the same sequence, and commits it, before each request to the platform, so each page has its own. It writes
+through the same function with that number. The overlap check above sees events only, so reconciliation must cover the
+overlap of its own reads with a delete event.
 
 **Deletes.** A resource is marked as gone in two cases:
 
@@ -146,14 +216,46 @@ partial or paged list of children never counts as complete.
   ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php), `order.deleted`), and the
   [read by id](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) still finds a trashed order.
 
-Any other empty answer is recorded as "not visible". So is an empty answer for an order outside the visible window,
-even after a delete event: the topic header is not signed, and such an order always reads as empty. A later successful
-read of a live resource clears `gone_at`. The WooCommerce topics for "restored" are subscribed for that reason.
+Any other empty answer is recorded as "not visible": the row stays as it is, and the event is closed with the outcome
+`not_visible`. So is an empty answer for an order outside the visible window,
+even after a delete event: the topic header is not signed, and such an order always reads as empty. The age comes from
+the stored `source_created_at`, and the last day of the window counts as outside, as in section 4. If the order is not
+stored, its age is unknown and there is nothing to mark, so the event is also closed as "not visible". The rule uses
+the setting `order_window_days` of the shop. A Shopify shop without that setting has no protection for old orders, so
+the step that connects a shop must set it.
 
-**Retries.** Timeouts, 5xx and network errors are retried with growing waits and random jitter. `attempts` goes up at
-claim time, so an event that kills the process also runs out of tries. A wait for the rate budget gives the try back.
-After the last try the event moves to the dead-letter list, which is a status in the same table, with an error class
-and no payload. If the last try ended in a crash, the claim step moves it there. It can be replayed.
+A disconnect event for stock names one location. If the item itself reads as empty, only that level is marked.
+
+A later successful read of a live resource clears `gone_at`. The WooCommerce topics for "restored" are subscribed for that
+reason.
+
+**Retries.** `attempts` goes up at claim time, so an event that kills the process also runs out of tries. After the last
+of 20 tries the event moves to the dead-letter list, which is a status in the same table, with an error class
+and no payload. If the last try ended in a crash, the claim step moves it there. The next claim of any worker then logs
+how many events of which shop ended that way; the function `take_unlogged_dead` returns each one once. The reader knows four kinds of errors:
+
+| What happened | Answer |
+|---|---|
+| temporary: timeout, network, 5xx | try again after a random time between zero and a limit that doubles from 10 s up to 1 h |
+| throttled, with a wait | waits as long as asked, plus up to a quarter as jitter. A wait above 1 h is cut to 1 h. The try is given back 50 times and counted in `waits`. After that each throttle uses up a try, so the event cannot go round for ever |
+| access refused | the shop becomes `authorize_again`, so all its events wait. The try is given back. A shop paused by hand stays `paused` |
+| permanent | dead at once, because another try changes nothing |
+| any other exception, in the reader or in the apply | like temporary, with the class name of the exception, never its text |
+| the shop is not active when the read ends | nothing is written, the try is given back. Somebody may have paused it because its address is wrong |
+
+**How long an outage may last.** With 20 tries an event of a shop that is down ends after 5.7 h in the middle, after
+3.6 h or later in 99 of 100 cases, and after 11.4 h at most (simulated in a test, without the time of the reads). So an
+outage of about 3 h needs no person. The price: after the outage an event can wait up to 1 h for its next try, and an
+event that kills the worker does so 20 times. Reconciliation repairs a shop earlier than that.
+
+**Open for [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5).** A slow read with the old token can
+fail after the shop was authorised again, and would set it back to `authorize_again`. The step that stores a new token
+must cover this.
+
+These numbers are starting values. A dead event can be replayed for one tenant or one shop
+(`python -m commerce_connector.dead_events`): it gets all its tries again. A replay is safe, because the worker reads
+the state of now.
+
 One claim moves at most 100 such events per shop and then asks the next shop, so an empty answer can mean that more are
 left, and the next call goes on from there.
 
@@ -197,8 +299,8 @@ Each difference gets one class:
 | different at the same time | same source time, other total or stock | replace it and report it; this points to a bug or a silent change |
 | gone at source | inside the visible window, absent from the full list, and a read by id confirms it (empty or `trash`) | mark as gone |
 | not visible | outside the window that the platform lets us read | keep it and count it separately |
-| newer here | our source time is newer, and our `fetched_at` is later than the start of the page read | no action |
-| time went back | our source time is newer, but we read it before the page read started, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
+| newer here | our source time is newer, and our `read_number` is higher than the number of the page read | no action |
+| time went back | our source time is newer, but our `read_number` is lower than the number of the page read, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
 
 A repair uses the same mapper and the same "newer state only" rule as the worker. A second run directly after the first
 therefore changes nothing, unless the shop changed. The report holds counts and ids, no personal data.
@@ -262,6 +364,8 @@ A person repairs the subscription, because the connector has no write access.
 | "Exactly once" delivery | Cannot be promised over HTTP; the plan is "at least once" with an apply step that is safe to repeat |
 | Our own clock for the cursor | Clock difference between two machines can skip changes |
 | Bulk queries for the full list | Good for large shops, but [they must be enabled, and again after 31 days without use](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries); out of scope for v0.1.0 |
+| A parent table for stock items | It would hold the lock and the time of the last read, but adds a table for a rare overlap that a second read settles |
+| Close a delete event at once if nothing is stored | A slow read that started earlier could insert the deleted order as live |
 | `LISTEN` and `NOTIFY` to wake the worker | A short polling interval is enough; this can be added without a new design |
 
 ## Not confirmed or contradictory

@@ -183,6 +183,8 @@ class RoleTest(MigratedDatabaseTest):
     def test_rights_of_the_application(self) -> None:
         expected = {table: {"SELECT", "INSERT", "UPDATE"} for table in TENANT_TABLES}
         expected["order_line"].add("DELETE")
+        # USAGE without UPDATE: the application takes numbers but cannot set the sequence back.
+        expected["read_number_seq"] = {"USAGE"}
         self.assertEqual(self.rights(db.APP_ROLE), expected)
 
     def test_rights_of_the_router(self) -> None:
@@ -224,7 +226,9 @@ class RoleTest(MigratedDatabaseTest):
         ).fetchall()
         by_owner = {role: {name for owner, name in rows if owner == role} for role, _ in rows}
         self.assertEqual(set(by_owner), {db.OWNER_ROLE, db.ROUTER_ROLE})
-        self.assertEqual(by_owner[db.ROUTER_ROLE], {"find_shop", "claim_event", "list_all_shops"})
+        self.assertEqual(
+            by_owner[db.ROUTER_ROLE], {"find_shop", "claim_event", "list_all_shops", "take_unlogged_dead"}
+        )
 
     def test_application_cannot_create_objects(self) -> None:
         for statement in ("create table t (id int)", "create temporary table t (id int)", "create schema s"):

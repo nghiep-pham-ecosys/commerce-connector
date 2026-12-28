@@ -5,8 +5,9 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://github.com/nghiep-pham-ecosys) workspace.
 
 > **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
-> functions that find a shop and claim an event, and the webhook intake. The intake was tested with synthetic
-> deliveries only, not with a real shop. Nothing works on the stored events yet; everything else below is planned.
+> functions that find a shop and claim an event, the webhook intake, and the worker that applies events. Both were tested
+> with synthetic data only, not with a real shop. The worker has no client for a platform yet, so it does not start
+> ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). Everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -46,7 +47,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (intake built, the rest planned)"]
+    subgraph connector["Connector (intake and worker built, the rest planned)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -176,11 +177,29 @@ Keep it in a password manager. Without it the stored secrets cannot be read.
 - WooCommerce shows an error when you save a new webhook, because its first ping has no signature
   ([ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md#2-intake-verify-find-store-answer)).
 
+### Event worker
+
+```sh
+just worker                                              # stops at once until issue #6 brings a client
+just dead-events list --shop <shop-id>                   # what ran out of tries, and why
+just dead-events replay --shop <shop-id>                 # give these events all their tries again
+just dead-events replay --tenant <tenant-id> --error-class temporary
+```
+
+- One process works on one event at a time. Several processes can run side by side.
+- SIGTERM or Ctrl-C stops it after the current event. A second signal stops it at once; the event comes back when its
+  lease of 2 minutes ends.
+- Its log names ids, topics and error classes, never data of a shop. What the classes and outcomes mean:
+  [data model](docs/data-model.md#what-happened-to-an-event).
+- A shop that refuses access gets the status `authorize_again`. Its events wait and lose no try until the status is
+  `active` again. There is no command for that yet
+  ([#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)).
+
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `credentials.py` (stored webhook secrets), `secret_box.py` (encryption, masked secrets) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (what a platform client must offer), `model.py` (newer state only), `dead_events.py` (list and replay), `credentials.py` (stored webhook secrets), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |

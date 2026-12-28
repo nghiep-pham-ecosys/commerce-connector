@@ -23,6 +23,14 @@ db-migrate:
 intake:
     uv run --locked python -m commerce_connector.intake
 
+# Start the event worker. Until issue #6 brings a platform client it stops at once and says so.
+worker:
+    uv run --locked python -m commerce_connector.worker
+
+# Events that ran out of tries: `just dead-events list --shop <id>`, then `just dead-events replay --shop <id>`
+dead-events *arguments:
+    uv run --locked python -m commerce_connector.dead_events {{ arguments }}
+
 # All tests (unittest, files tests/test_*.py). They need `just db-up` and use databases of their own.
 test:
     uv run --locked python -m unittest discover -v -s tests -p 'test_*.py'

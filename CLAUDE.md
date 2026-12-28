@@ -17,6 +17,8 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 | `just db-up`, `just db-down` | start and stop Postgres on `127.0.0.1:55440`; the volume stays |
 | `just db-migrate` | create the roles and the development database, apply the migrations |
 | `just intake` | start the webhook intake on `127.0.0.1:8080`; needs the variables in the README |
+| `just worker` | start the event worker; it stops at once until issue #6 brings a platform client |
+| `just dead-events list\|replay --shop <id>` | show or retry the events that ran out of tries |
 | `just test` | all tests (`unittest`, files `tests/test_*.py`); fails without Postgres |
 
 ## Database rules
@@ -25,6 +27,7 @@ A multi-tenant connector that keeps orders and stock in step between online shop
   (`src/commerce_connector/migrations/0001_tenant_tables.sql` shows the pattern). A test fails otherwise.
 - Never change a migration that is on `main`. Write a new file.
 - Work on tenant data only inside `db.tenant_transaction`.
+- Write the common model only through `model.store`, and the status of an event only through `Worker._let_go`.
 
 ## Ship
 

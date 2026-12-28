@@ -7,8 +7,12 @@ with links to the official pages (checked on 2026-12-28).
 **Status.** "Tested" links to the test that proves the handling. "Planned" means that the handling is not complete and
 not proven. Each issue updates its own rows, and [#9] checks that none is left.
 
-The claim function already covers the database part of F19, F20, F37 and F38
-([tests](../tests/test_router_functions.py)). These rows stay "planned" until the worker exists.
+The claim function already covers the database part of F20 ([tests](../tests/test_router_functions.py)). The row stays
+"planned" until the budgets exist. The worker rows are tested with a fake reader, not with a platform.
+
+The worker already covers its part of F08 and F23: an access error stops the shop and never marks a row as gone
+([tests](../tests/test_worker.py), `FailureTest`, `GoneTest`). These rows stay "planned" until the tokens and the clients
+exist.
 
 The intake already covers its part of F04, F05 and F26: [secrets are masked](../tests/test_secret_box.py), a webhook
 secret that was copied to another shop is refused, and personal data in a body reaches no table and no log
@@ -35,7 +39,7 @@ secret that was copied to another shop is refused, and personal data in a body r
 |---|---|---|---|---|---|
 | F09 | The body was changed or the secret is wrong | False events enter | Signature over the raw bytes, constant-time compare, 401 | [#3] | [tested](../tests/test_intake.py) (`SignatureTest`) |
 | F10 | The secret is being rotated | Good events are refused | The old and the new secret are both accepted | [#3] | [tested](../tests/test_intake.py) (`SignatureTest`) |
-| F11 | A valid body comes with a forged shop or topic header | An event is stored for the wrong shop | The event only causes a read with that shop's own token; a delete needs a read as proof, and an order outside the visible window is never marked as gone | [#4] | planned |
+| F11 | A valid body comes with a forged shop or topic header | An event is stored for the wrong shop | The event only causes a read with that shop's own token; a delete needs a read as proof, and an order outside the visible window is never marked as gone | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
 | F12 | The same delivery comes twice | Double work | Unique delivery key; the second one gets 200 and stores nothing | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
 | F13 | Two WooCommerce orders share one delivery id | The second event is dropped as a duplicate | The key also holds the resource id and the modified time | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
 | F14 | The sender's time limit passes | The delivery counts as failed | The intake stores and answers; all other work comes later | [#3] | [tested](../tests/test_intake.py) (`NoProcessingTest`) |
@@ -48,16 +52,42 @@ secret that was copied to another shop is refused, and personal data in a body r
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
 |---|---|---|---|---|---|
-| F16 | Events come in the wrong order | An old state replaces a new one | The worker reads the current state; an older one is not applied | [#4] | planned |
-| F17 | The process stops between two steps | Half of a change is stored | One transaction for the change and the event; the lease ends and the event is claimed again | [#4] | planned |
-| F18 | A slow worker loses its lease | Two workers apply one event | Every status change needs the current claim token | [#4] | planned |
-| F19 | One event always fails | It blocks the queue or is retried for ever | Limited tries, then the dead-letter list; replay by hand | [#4] | planned |
+| F16 | Events come in the wrong order | An old state replaces a new one | The worker reads the current state; an older one is not applied | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`) |
+| F17 | The process stops between two steps | Half of a change is stored | One transaction for the change and the event; the lease ends and the event is claimed again | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`, `LeaseTest`) |
+| F18 | A slow worker loses its lease | Two workers apply one event | Every status change needs the current claim token; otherwise the model changes are rolled back too | [#4] | [tested](../tests/test_worker.py) (`LeaseTest`) |
+| F19 | One event always fails | It blocks the queue or is retried for ever | 20 tries over about 6 h (11.4 h at most), so an outage of about 3 h needs no person; then the dead-letter list; replay by hand | [#4] | [tested](../tests/test_worker.py) (`FailureTest`, `ReplayTest`) |
 | F20 | One shop sends very many events | Other shops wait | The shop served longest ago comes first; budgets are per shop | [#6] | planned |
-| F37 | An event kills the worker process | It is claimed again for ever | `attempts` goes up at claim time; the claim step moves it to the dead-letter list | [#4] | planned |
-| F38 | A shop is paused while events wait | They use up their tries and go to the dead-letter list | The claim skips shops that are not active | [#4] | planned |
-| F39 | An order line, variant or stock location is removed | The old child row stays live | Parent and children are written as one set | [#4] | planned |
-| F40 | A deleted order is restored | It stays marked as gone | A successful read of a live resource clears `gone_at` | [#4] | planned |
-| F41 | The platform answers with an older state than the event had | The event is closed and the change is missed | The read counts as stale and is retried | [#4] | planned |
+| F37 | An event kills the worker process | It is claimed again for ever | `attempts` goes up at claim time; the claim step moves it to the dead-letter list, and the next claim logs the count | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
+| F38 | A shop is paused while events wait | They use up their tries and go to the dead-letter list | The claim skips shops that are not active; a pause during a read gives the try back | [#4] | [tested](../tests/test_worker.py) (`FailureTest`) |
+| F39 | An order line, variant or stock location is removed | The old child row stays live | Parent and children are written as one set; an incomplete list removes nothing | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
+| F40 | A deleted order is restored | It stays marked as gone | A successful read of a live resource clears `gone_at` | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
+| F41 | The platform answers with an older state than the event had | The event is closed and the change is missed | The read counts as stale and is retried, unless the copy already holds the change; dead as `stale_read` after the last try. Without a source time to compare, only reconciliation repairs it (see "Not covered") | [#4] | [tested](../tests/test_worker.py) (`StaleReadTest`) |
+| F49 | A resource is deleted before it is stored, while a slower read is still open | The slow read inserts the deleted order as live | No row can remember the empty read, so the event is retried while an earlier read of the resource is open | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
+| F50 | Two workers read one stock item at once | A removed location comes back | One lock per item; an older read that lists an unknown location is retried | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`, `ChildrenTest`) |
+| F51 | The platform throttles one event for ever | It goes round without a trace | A limited number of free waits, counted in the event; then each one uses up a try | [#4] | [tested](../tests/test_worker.py) (`FailureTest`) |
+| F52 | The database is away or silent while the worker runs | The worker stops or hangs | A client-side deadline per connection; the loop waits and asks again | [#4] | [tested](../tests/test_worker.py) (`LoopTest`) |
+| F53 | A worker freezes inside a transaction | Its locks block the order for every other worker | Postgres ends an idle transaction after the deadline | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
+| F54 | The clock of the database steps back | A later read counts as older; a deleted order stays live | Reads are ordered by a number from one sequence, not by the clock | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`) |
+| F55 | A variant moves to another product while an old read of the first one is open | The old read takes it back, and it is later marked as gone | Only a read with a higher number moves a variant; if no row can tell, the event is retried | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
+| F56 | A partial stock list does not contain the location of the event | The event is closed and the change is missed | The event is retried as `partial_read` | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
+
+### Issue #4, "Done when"
+
+All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
+
+| Done when | Test |
+|---|---|
+| Stopped between two steps, the next run gives the right state | `test_killed_between_claim_and_apply`, `test_killed_between_the_model_and_the_commit` (real processes, SIGKILL) |
+| An older update after a newer one changes nothing | `test_older_update_after_a_newer_one_changes_nothing`, `test_any_order_of_arrival_gives_the_same_state` |
+| A failing event ends in the dead-letter list and can be replayed | `test_failing_event_ends_dead_and_can_be_replayed` |
+| Two workers never apply the same event at the same time | `test_parallel_workers_apply_every_event_once` |
+| A worker that lost its lease changes nothing | `test_no_way_to_let_go_works_without_the_token`, `test_lease_lost_during_a_slow_read_keeps_the_result_of_the_other_worker` |
+| An event that kills the worker ends in the dead-letter list | `test_event_that_kills_the_worker_ends_dead` |
+| Events of a paused shop wait and lose no try | `test_paused_shop_waits_and_goes_on`, `test_pause_during_a_read` |
+| A removed child does not stay live, an incomplete list removes nothing | `test_removed_order_line`, `test_incomplete_order_removes_no_line`, `test_removed_variant_and_incomplete_product`, `test_removed_stock_location_and_incomplete_list` |
+| A trashed order is gone, a restored one is live | `test_trashed_order_is_gone_and_a_restored_one_is_live` |
+| A forged delete does not mark an order as gone | `test_forged_delete_of_an_existing_order`, `test_forged_delete_outside_the_visible_window` |
+| A read that is older than the event is retried | `test_stale_read_is_retried` |
 
 ## Platform clients and mapping
 
@@ -95,6 +125,14 @@ secret that was copied to another shop is refused, and personal data in a body r
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.
 - **A very long chunk line** in a request without `Content-Length` costs the web server CPU time before the body limit
   applies. The proxy in front should send requests on with a `Content-Length`.
+- **A platform that lags behind its own events, without a source time to compare.** After a delete event, a read can
+  still show the order live. After a create event, a read can still be empty. Both events are closed (`applied` and
+  `not_visible`), because the answer looks like a normal one: a delete event of WooCommerce has no time, and an empty
+  read never has one. Only reconciliation ([#8]) repairs this.
+- **A reader that ignores its timeout** holds its worker process. The event is safe, because its lease ends and another
+  process takes it, but the hanging process needs a restart. The worker logs a read that took too long once it ends.
+- **An outage of the database during a claim or an apply** can cost the event in hand one try.
+- **Stock levels of a deleted product** stay live until their own event or the full comparison ([#8]).
 - **Loss of the database.** The model can be read again from the shops, but only as far back as the platform allows.
   Older orders would be lost, so a real deployment needs backups.
 - **Retention of old events, removal of a shop's data after an uninstall and the Shopify privacy topics** are out of
