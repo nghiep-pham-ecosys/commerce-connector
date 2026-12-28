@@ -113,10 +113,11 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 | F42 | A WooCommerce product event carries a variation id | A variation is stored as a product | The parent product is read and applied | [#7] | planned |
 | F61 | Several processes read one shop at once | Together they ask for more than the platform allows | One count in Postgres; the cost is reserved before a request and corrected after it | [#6] | [tested](../tests/test_budget.py) (`SettleTest`, `LockTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, with real processes) |
 | F62 | A process dies during a request | Its points are held back for ever, or used twice | The reservation ends by itself and counts as used until the next answer | [#6] | [tested](../tests/test_budget.py) (`SettleTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, SIGKILL) |
-| F63 | A list repeats a page or a cursor | The read never ends | Each page must bring something new; at most 25,000 objects per list | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
+| F63 | A list repeats a page or a cursor | The read never ends | Each page must bring something new; a list that reaches 25,000 objects is an error, never a whole list | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
 | F64 | A resource changes between two pages of its children | A child is missed and counts as removed | The parent is compared on each page; a difference ends the read, and it is tried again | [#6] | [tested](../tests/test_shopify_client.py) (`ReadTest`) |
 | F65 | A query costs more than one query may | It is retried for ever | It fails at once as `permanent`, and the log names the query | [#6] | [tested](../tests/test_shopify_client.py) (`ErrorTest`, `QueryTest`) |
 | F66 | A token gets old during a long read, after it was replaced once | The shop is stopped although it works | The refusal of an expired token is never final | [#6] | [tested](../tests/test_shopify_client.py) (`TokenRefusalTest`) |
+| F67 | One page of a list cannot be used | The next try goes on behind it, and its rows look gone | The place in the list moves only after the whole page was read | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
 
 ### Issue #6, "Done when"
 

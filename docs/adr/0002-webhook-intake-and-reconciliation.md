@@ -340,6 +340,8 @@ are starting values.
   could have the missing scope, and after a second refusal the shop becomes `authorize_again`. A shop that Shopify
   itself closed (402, 403, 423, `SHOP_INACTIVE`) counts as temporary, because a new authorization would not open it.
 - **Pages.** At most 250 objects per page and [25,000 per list](https://shopify.dev/docs/api/usage/pagination-graphql#pagination-limits).
+  Shopify does not document what the answer looks like at that limit. So a list that reaches 25,000 objects is never
+  taken as whole, even if the answer says that nothing follows: the caller must split it by time.
   A page that repeats its cursor or brings nothing new ends the read with an error. If the resource changes between two
   pages of its children, the read fails and is tried again: a list made of two states could hide a child.
 - **WooCommerce.** No API rate limit is documented on the [REST API page](https://developer.woocommerce.com/docs/apis/rest-api/), and a host may set one. The client uses its own

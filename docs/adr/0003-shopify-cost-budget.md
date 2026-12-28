@@ -78,9 +78,12 @@ highest possible cost of every query, one point per object, and fails above 1,00
 
 - Each request costs two short transactions.
 - The count is careful: with many requests at once, some points stay unused for a moment.
-- There is no queue inside one shop. A query with a high cost can wait longer than cheap ones. The first read of a new
-  query needs 1,100 points, once per shop. Until its answer is here, the other processes are told to wait for up to
-  11 s, although the answer often comes much sooner.
+- There is no queue inside one shop, so cheap queries can keep taking the points that an expensive one waits for. On a
+  shop that is always busy, its event can end in the dead-letter list. The worker gives the try back for 50 waits; after
+  that each wait uses up one of the 20 tries, so the 70th wait in a row ends the event as `throttled`
+  ([ADR 0002](0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)). It can be replayed.
+- The first read of a new query needs 1,100 points, once per shop. Until its answer is here, the other processes are
+  told to wait for up to 11 s, although the answer often comes much sooner.
 - Another installation of the connector with the same app is not in this count. The next answer shows what it used.
 
 ## Revisit when

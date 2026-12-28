@@ -21,7 +21,7 @@ import json
 import logging
 import re
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -37,7 +37,9 @@ from commerce_connector.tokens import Credential, TokenProvider
 
 # The only place that names the version. It is accessible until 2027-10-16.
 API_VERSION = "2026-10"
-MAX_OBJECTS = 25_000  # Shopify pages no further than this in one list
+# Shopify pages no further than this in one list. No page says what the last answer looks like there, so a list that
+# gets this far never counts as whole.
+MAX_OBJECTS = 25_000
 MAX_REFUSALS = 3  # credentials for one request; the provider normally ends this earlier
 
 VERSION = re.compile(r"[A-Za-z0-9.-]{1,20}")
@@ -81,7 +83,7 @@ class Page:
 
 
 class TooManyObjects(PermanentError):
-    """The list is longer than Shopify lets us read. Ask for shorter spans of time."""
+    """The list is as long as Shopify lets us read, so its end may be missing. Ask for shorter spans of time."""
 
 
 class _Kind(Enum):
@@ -215,8 +217,8 @@ class Listing:
         # the stored one, however long the list takes.
         reading = _Reading(self._client, *self._shop, self._timeout)
         data = reading.ask(self._query, {"after": self._pages.after, "filter": self._filter})
-        records = tuple(self._record(node) for node in self._pages.take(_member(data, self._query.root)))
-        return Page(records, self._pages.finished)
+        records = self._pages.take(_member(data, self._query.root), self._record)
+        return Page(tuple(records), self._pages.finished)
 
     def _record(self, node: dict) -> Record:
         if self._query.children is None:
@@ -311,8 +313,12 @@ class _Pages:
         self._ids: set[str] = set()
         self._count = 0
 
-    def take(self, connection: object) -> list[dict]:
-        """The objects of the next page. After an error the place is still the old one."""
+    def take[T](self, connection: object, build: Callable[[dict], T] = lambda node: node) -> list[T]:
+        """The objects of the next page, each one passed through `build`.
+
+        After an error the place is still the old one, also after an error of `build`. So the same page can be asked
+        for again, and none is lost.
+        """
         page = connection if isinstance(connection, dict) else {}
         nodes, info = page.get("nodes"), page.get("pageInfo")
         if not (
@@ -328,14 +334,17 @@ class _Pages:
             # its cursor says.
             if ids <= self._ids or not isinstance(cursor, str) or not cursor or cursor in self._cursors:
                 raise TemporaryError("a page does not lead to the next one")
-            if self._count + len(nodes) >= MAX_OBJECTS:
-                raise TooManyObjects(f"the list has more than {MAX_OBJECTS} objects; split it by time")
+        if self._count + len(nodes) >= MAX_OBJECTS:
+            raise TooManyObjects(f"the list has {MAX_OBJECTS} objects or more; split it by time")
+        built = [build(node) for node in nodes]
+        # Nothing below can fail.
+        if info["hasNextPage"]:
             self._cursors.add(cursor)
             self.after = cursor
         self._ids |= ids
         self._count += len(nodes)
         self.finished = not info["hasNextPage"]
-        return nodes
+        return built
 
 
 def _member(data: dict, name: str) -> object:
@@ -370,7 +379,8 @@ def _examine(answer: Answer) -> _Outcome:
         if answer.status == 401:
             return _Outcome(_Kind.REFUSED, Report(used=0), reason=reason)
         if answer.status == 429:
-            return _Outcome(_Kind.THROTTLED, Report(used=0), reason=reason, wait=wait_seconds(answer))
+            # Throttled: the count goes to zero, so that the other processes stop too.
+            return _Outcome(_Kind.THROTTLED, Report(used=0, throttled=True), reason=reason, wait=wait_seconds(answer))
         # 402, 403, 404 and 423 mean that the platform closed the shop. A new authorisation would not open it.
         # A redirect means that the shop moved to another name.
         later = answer.status >= 500 or answer.status < 400 or answer.status in (402, 403, 404, 423)

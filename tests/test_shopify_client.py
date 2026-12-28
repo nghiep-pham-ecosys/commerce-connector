@@ -15,6 +15,7 @@ from commerce_connector.platform_http import Answer
 from commerce_connector.reader import (
     AccessError,
     PermanentError,
+    ReadError,
     ReadRequest,
     Resource,
     SetupError,
@@ -426,6 +427,28 @@ class ThrottleTest(ClientTest):
         self.fake.query_faults = [429]
         self.assertEqual(self.fails(ThrottledError, self.read).wait_seconds, 10)
 
+    def test_429_stops_the_other_processes_too(self) -> None:
+        self.fake.costs["OrderById"] = (300, 10)
+        self.warm_up()
+        self.fake.query_faults = [429]
+        self.fails(ThrottledError, self.read)
+        other = self.new_client()
+        self.fails(ThrottledError, lambda: other.read(self.request(), 30))
+        self.assertEqual(len(self.fake.queries), 1)
+
+    def test_wait_must_fit_the_time_that_is_left(self) -> None:
+        """A long patience does not help if the read must end before the points are there."""
+        self.fake.costs["OrderById"] = (300, 10)
+        self.fake.store(ACME).objects["orders"] = [order(lines=60)]
+        self.warm_up()
+        self.client = self.new_client(patience=1000)
+        # Enough for the first page. The second one is some points short, and they need about 50 s.
+        self.drain(level=405, restore=0.1)
+        with mock.patch.object(shopify_client.time, "sleep") as sleep:
+            self.assertGreater(self.fails(ThrottledError, self.read).wait_seconds, 30)
+        sleep.assert_not_called()
+        self.assertEqual(len(self.fake.queries), 1)
+
     def test_throttle_is_never_answered_at_once(self) -> None:
         """Even if the numbers say that there is enough."""
         self.warm_up()
@@ -477,6 +500,48 @@ class ThrottleTest(ClientTest):
         with mock.patch.object(shopify_client.time, "sleep", look):
             self.read()
         self.assertEqual(seen, [0])
+
+
+class DoubtfulAnswerTest(ClientTest):
+    """What the budget counts if an answer is missing or says nothing about its cost."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.fake.costs["OrderById"] = (300, 10)
+        self.warm_up()
+
+    def test_request_without_an_answer_stays_reserved(self) -> None:
+        for fault in ("lost", "cut"):
+            with self.subTest(fault=fault):
+                self.as_tenant(self.acme, "delete from rate_reservation")
+                self.drain(level=650, restore=0.01)
+                self.fake.query_faults, sent = [fault], len(self.fake.queries)
+                self.fails(TemporaryError, self.read, "no answer")
+                self.assertEqual(self.as_tenant(self.acme, "select cost::int from rate_reservation"), [(300,)])
+                # 650 less 300 is not enough for another 300 and the spare.
+                self.fails(ThrottledError, lambda: self.new_client().read(self.request(), 30))
+                self.assertEqual(len(self.fake.queries), sent + 1)
+
+    def test_reservation_lasts_as_long_as_the_platform_may_work(self) -> None:
+        settings = self.client.settings
+        hold = timedelta(seconds=settings.request + settings.linger)
+        before = self.app.execute("select clock_timestamp()").fetchone()[0]
+        self.fake.query_faults = ["cut"]
+        self.fails(TemporaryError, lambda: self.read(timeout=300), "no answer")
+        after = self.app.execute("select clock_timestamp()").fetchone()[0]
+        ((ends,),) = self.as_tenant(self.acme, "select expires_at from rate_reservation")
+        self.assertGreaterEqual(ends, before + hold)
+        self.assertLessEqual(ends, after + hold)
+
+    def test_error_status_without_numbers_uses_the_whole_cost(self) -> None:
+        for status, kind in ((500, TemporaryError), (404, TemporaryError), (400, SetupError)):
+            with self.subTest(status=status):
+                self.drain(level=1000, restore=0.01)
+                self.fake.query_faults = [status]
+                self.fails(kind, self.read)
+                found = self.as_tenant(self.acme, "select round(available)::int from rate_budget")
+                self.assertEqual(found, [(700,)])
+                self.assertEqual(self.as_tenant(self.acme, "select count(*) from rate_reservation"), [(0,)])
 
 
 class TwoShopsTest(ClientTest):
@@ -655,6 +720,49 @@ class ListingTest(ClientTest):
         self.assertEqual(len({record.fields["id"] for record in found}), 250)
         self.assertEqual(len(found), 250)
 
+    def test_no_page_is_lost_after_any_error(self) -> None:
+        """The retry asks for the same page, whatever was wrong with it, in the middle and at the end."""
+
+        def nodes(content: dict) -> list:
+            return content["data"]["inventoryItems"]["nodes"]
+
+        faults = {
+            "inner connection": lambda content, _: nodes(content)[3].update(inventoryLevels=None),
+            "inner page info": lambda content, _: nodes(content)[-1]["inventoryLevels"].update(pageInfo={}),
+            "node without an id": lambda content, _: nodes(content)[3].pop("id"),
+            "node that is no object": lambda content, _: nodes(content).append(None),
+            "outer page info": lambda content, _: content["data"]["inventoryItems"].update(pageInfo=None),
+            "no list": lambda content, _: content["data"].update(inventoryItems=None),
+            "no field": lambda content, _: content.update(data={}),
+            "no data": lambda content, _: content.update(data=None),
+            "error with data": error_with("INTERNAL_SERVER_ERROR", data={"inventoryItems": None}),
+            "own fault": error_with("undefinedField"),
+            "throttle": "throttle",
+            "no answer": "lost",
+            "status": 503,
+        }
+        self.many_points()
+        self.fake.store(ACME).objects["inventoryItems"] = [item(number) for number in range(1, 61)]
+        query = shopify_queries.STOCK_BY_CREATION
+        whole = [record.fields["id"] for page in self.listing(query) for record in page.records]
+        self.assertEqual(len(whole), 60)
+        for name, fault in faults.items():
+            for bad_page in (1, 2, 3):
+                with self.subTest(fault=name, bad_page=bad_page):
+                    self.fake.query_faults = [None] * (bad_page - 1) + [fault]
+                    listing, found, errors = self.listing(query), [], 0
+                    while True:
+                        try:
+                            page = next(listing)
+                        except StopIteration:
+                            break
+                        except ReadError:
+                            errors += 1
+                            self.assertEqual(errors, 1)
+                            continue
+                        found += [record.fields["id"] for record in page.records]
+                    self.assertEqual((errors, found), (1, whole))
+
     def test_request_is_sent_only_when_the_page_is_asked_for(self) -> None:
         """The comparison takes a read number before each request."""
         self.many_points()
@@ -682,9 +790,21 @@ class ListingTest(ClientTest):
         store = self.fake.store(ACME)
         store.paging, store.bucket = "endless", Bucket(1_000_000, 100)
         with mock.patch.object(shopify_client, "MAX_OBJECTS", 500):
-            self.fails(TooManyObjects, lambda: list(self.listing()), "500 objects; split it by time")
+            self.fails(TooManyObjects, lambda: list(self.listing()), "500 objects or more; split it by time")
         self.assertEqual(len(self.fake.queries), 5)
         self.assertEqual(shopify_client.MAX_OBJECTS, 25_000)
+
+    def test_list_that_ends_at_the_limit_does_not_count_as_whole(self) -> None:
+        """The platform may say there that nothing follows, although more exists."""
+        self.many_points()
+        self.fake.store(ACME).objects["orders"] = [order(number) for number in range(1000, 1200)]
+        with mock.patch.object(shopify_client, "MAX_OBJECTS", 200):
+            listing = self.listing()
+            self.assertFalse(next(listing).last)
+            for _ in range(2):  # and asking again does not end the list quietly
+                self.fails(TooManyObjects, lambda: next(listing))
+        with mock.patch.object(shopify_client, "MAX_OBJECTS", 201):
+            self.assertEqual([page.last for page in self.listing()], [False, True])
 
 
 class QueryTest(TestCase):
