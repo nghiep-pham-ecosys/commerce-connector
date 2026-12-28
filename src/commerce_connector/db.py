@@ -44,7 +44,13 @@ def password(role: str) -> str:
     return value
 
 
-def connect(role: str = APP_ROLE, dbname: str | None = None) -> psycopg.Connection:
+def connect(
+    role: str = APP_ROLE,
+    dbname: str | None = None,
+    *,
+    connect_timeout: int = 5,
+    statement_timeout_ms: int | None = None,
+) -> psycopg.Connection:
     """Connect as one role. No transaction is open until the code asks for one."""
     return psycopg.connect(
         host=host(),
@@ -52,7 +58,8 @@ def connect(role: str = APP_ROLE, dbname: str | None = None) -> psycopg.Connecti
         user=role,
         password=password(role),
         dbname=dbname or database_name(),
-        connect_timeout=5,
+        connect_timeout=connect_timeout,
+        options=f"-c statement_timeout={statement_timeout_ms}" if statement_timeout_ms else None,
         autocommit=True,
     )
 

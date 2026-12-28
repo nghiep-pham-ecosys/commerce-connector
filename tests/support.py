@@ -19,6 +19,7 @@ from commerce_connector.setup_database import setup_database
 TENANT_TABLES = (
     "tenant",
     "shop",
+    "shop_credential",
     "raw_event",
     "product",
     "variant",
@@ -84,14 +85,26 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
         self.as_tenant(tenant_id, "insert into tenant (id, label) values (%s, %s)", (tenant_id, label))
         return tenant_id
 
-    def add_shop(self, tenant_id: UUID, name: str, status: str = "active") -> UUID:
+    def add_shop(self, tenant_id: UUID, name: str, status: str = "active", platform: str = "woocommerce") -> UUID:
+        # A Shopify shop is found by its domain, a WooCommerce shop by a key of its own.
+        shop_key = f"{name}.example.com" if platform == "shopify" else f"key-{name}"
         return self.as_tenant(
             tenant_id,
             """
             insert into shop (tenant_id, platform, base_url, shop_key, status)
-            values (%s, 'woocommerce', %s, %s, %s) returning id
+            values (%s, %s, %s, %s, %s) returning id
             """,
-            (tenant_id, f"https://{name}.example.com", f"key-{name}", status),
+            (tenant_id, platform, f"https://{name}.example.com", shop_key, status),
+        )[0][0]
+
+    def add_credential(self, tenant_id: UUID, shop_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into shop_credential (tenant_id, shop_id, kind, ciphertext, key_id)
+            values (%s, %s, 'webhook_secret', 'not a real ciphertext', 'none') returning id
+            """,
+            (tenant_id, shop_id),
         )[0][0]
 
     def add_event(self, tenant_id: UUID, shop_id: UUID, delivery_key: str) -> UUID:
@@ -170,6 +183,7 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
         return {
             "tenant": tenant,
             "shop": shop,
+            "shop_credential": self.add_credential(tenant, shop),
             "raw_event": self.add_event(tenant, shop, "D1"),
             "product": product,
             "variant": self.add_variant(tenant, shop, product),
