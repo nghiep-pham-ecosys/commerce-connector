@@ -18,6 +18,8 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 | `just db-migrate` | create the roles and the development database, apply the migrations |
 | `just intake` | start the webhook intake on `127.0.0.1:8080`; needs the variables in the README |
 | `just worker` | start the event worker; it stops at once until issue #6 brings a platform client |
+| `just connect own-store\|authorize\|woocommerce` | connect a shop or authorise it again; asks for secrets, never takes them as arguments |
+| `just rotate-keys` | encrypt all stored secrets with the newest key, then count what still needs an old one |
 | `just dead-events list\|replay --shop <id>` | show or retry the events that ran out of tries |
 | `just test` | all tests (`unittest`, files `tests/test_*.py`); fails without Postgres |
 
@@ -28,6 +30,12 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 - Never change a migration that is on `main`. Write a new file.
 - Work on tenant data only inside `db.tenant_transaction`.
 - Write the common model only through `model.store`, and the status of an event only through `Worker._let_go`.
+
+## Secret rules
+
+- Get a credential only through `tokens.TokenProvider` (`get`, `replace`). Write a token or key only under `credentials.lock`.
+- Ask a platform only through `platform_http.PlatformHttp`. Keep plain secrets out of functions that raise.
+- A test with secrets extends `token_support.TokenTest`: it searches all logs and tracebacks for them.
 
 ## Ship
 

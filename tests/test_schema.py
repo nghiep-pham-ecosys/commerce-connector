@@ -122,6 +122,19 @@ class KeyTest(MigratedDatabaseTest):
             self.connect_shop(example, "woocommerce", "https://new.example.com", "key-acme-first")
         self.connect_shop(example, "shopify", "https://new.example.com", "key-acme-first")
 
+    def test_unknown_kind_or_grant_is_refused(self) -> None:
+        shopify = self.add_shop(self.acme, "acme-shopify", platform="shopify")
+        statements = [
+            ("update shop_credential set kind = 'password'", None),
+            ("update shop set access_grant = 'password' where id = %s", self.first),
+            ("update shop set access_grant = 'client_credentials' where id = %s", self.first),
+            ("update shop set access_grant = 'key_pair' where id = %s", shopify),
+        ]
+        self.add_credential(self.acme, self.first)
+        for statement, shop in statements:
+            with self.subTest(statement=statement), self.assertRaises(errors.CheckViolation):
+                self.as_tenant(self.acme, statement, (shop,) if shop else ())
+
     def test_address_that_is_not_normalised_is_refused(self) -> None:
         addresses = ("https://ACME-first.example.com", "https://acme-first.example.com/", "acme-first.example.com")
         addresses += ("https://user@acme-first.example.com", "https://acme-first.example.com?a=1", "https://a.example.com/b/")

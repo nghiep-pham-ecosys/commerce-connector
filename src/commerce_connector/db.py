@@ -32,20 +32,31 @@ class SettingsError(RuntimeError):
 
 def text_setting(variable: str, default: str = "") -> str:
     """Read a variable. Empty counts as not set."""
-    value = os.environ.get(variable) or default
+    # The value can be a secret, so it is in no local variable of a function that raises.
+    if not is_text(os.environ.get(variable) or default):
+        # Python hides such bytes in the text. They would only fail later, inside a request.
+        raise SettingsError(f"{variable} holds bytes that are not valid UTF-8.")
+    return os.environ.get(variable) or default
+
+
+def is_text(value: str) -> bool:
     try:
         value.encode()
     except UnicodeEncodeError:
-        # Python hides such bytes in the text. They would only fail later, inside a request.
-        raise SettingsError(f"{variable} holds bytes that are not valid UTF-8.") from None
-    return value
+        return False
+    return True
 
 
 def port_setting(variable: str, default: int) -> int:
-    value = text_setting(variable, str(default))
-    if not (value.isascii() and value.isdigit() and 1 <= int(value[:6]) <= 65535):
+    port = _port(text_setting(variable, str(default)))
+    if port is None:
         raise SettingsError(f"{variable} must be a port number from 1 to 65535.")
-    return int(value)
+    return port
+
+
+def _port(value: str) -> int | None:
+    good = value.isascii() and value.isdigit() and 1 <= int(value[:6]) <= 65535
+    return int(value) if good else None
 
 
 def host() -> str:
@@ -100,14 +111,21 @@ def connect(
     *,
     connect_timeout: int = 5,
     statement_timeout_ms: int | None = None,
+    idle_in_transaction_timeout_ms: int | None = None,
     deadline_seconds: float = math.inf,
 ) -> psycopg.Connection:
     """Connect as one role. No transaction is open until the code asks for one.
 
     The deadline counts from now and covers everything that is done on the connection. While the
     connection is being made, `connect_timeout` is the limit, for each address of the host.
+    `idle_in_transaction_timeout_ms` is for a process that freezes: the server then ends the transaction
+    and frees its locks.
     """
     started = time.monotonic()
+    limits = {
+        "statement_timeout": statement_timeout_ms,
+        "idle_in_transaction_session_timeout": idle_in_transaction_timeout_ms,
+    }
     conn = DeadlineConnection.connect(
         host=host(),
         port=port(),
@@ -115,7 +133,7 @@ def connect(
         password=password(role),
         dbname=dbname or database_name(),
         connect_timeout=connect_timeout,
-        options=f"-c statement_timeout={statement_timeout_ms}" if statement_timeout_ms else None,
+        options=" ".join(f"-c {name}={value}" for name, value in limits.items() if value) or None,
         autocommit=True,
     )
     conn.deadline = started + deadline_seconds

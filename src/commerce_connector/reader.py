@@ -128,6 +128,22 @@ class TemporaryError(ReadError):
     kind = "temporary"
 
 
+class SetupError(TemporaryError):
+    """Our own settings or code are at fault, for example the client secret of the app.
+
+    It is tried again like a temporary error, because a person can repair it for all shops at once. It never
+    stops a shop: that would make every shop wait for a new authorisation that is not needed.
+    """
+
+    kind = "setup"
+
+
+class ShopNotActiveError(TemporaryError):
+    """Somebody paused the shop. Nothing is sent to it."""
+
+    kind = "shop_not_active"
+
+
 class ThrottledError(ReadError):
     """The platform or our own budget asks for a wait."""
 
@@ -141,7 +157,11 @@ class ThrottledError(ReadError):
 
 
 class AccessError(ReadError):
-    """The shop refuses our credentials or scopes. A person has to authorise the shop again."""
+    """The shop refuses our credentials or scopes. A person has to authorise the shop again.
+
+    A client raises it only after `tokens.TokenProvider.replace` gave a new token and that one was refused too,
+    or if `replace` itself raised it.
+    """
 
     kind = "access"
 

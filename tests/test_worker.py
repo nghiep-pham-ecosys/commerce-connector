@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
@@ -22,6 +23,7 @@ from commerce_connector.reader import (
     AccessError,
     PermanentError,
     Resource,
+    SetupError,
     StockLevel,
     TemporaryError,
     ThrottledError,
@@ -1047,6 +1049,62 @@ class FailureTest(WorkerTest):
         self.make_due()
         self.assertTrue(self.worker.step() and self.worker.step())
         self.assertEqual(self.event(waiting), ("done", "applied"))
+
+    def authorise_again(self, status: str = "active") -> None:
+        """What a new authorisation does to the shop (tokens._activate)."""
+        self.rows(
+            "update shop set status = %s, authorization_number = authorization_number + 1 where id = %s",
+            status,
+            self.shop,
+        )
+
+    def test_slow_refusal_of_the_old_token_after_a_new_authorization(self) -> None:
+        def refused_late():
+            self.authorise_again()
+            raise AccessError
+
+        event = self.add()
+        self.reader.set(ORDER, "1001", refused_late, order())
+        self.worker.step()
+        self.assertEqual(self.rows("select status from shop where id = %s", self.shop), [("active",)])
+        self.assertEqual(self.event(event, "status, attempts, error_class"), ("pending", 0, "access"))
+        self.make_due()
+        self.worker.step()
+        self.assertEqual(self.event(event), ("done", "applied"))
+
+    def test_refusal_of_the_new_token_stops_the_shop(self) -> None:
+        """The other side of the rule: a claim that already knows the new authorisation counts."""
+        self.authorise_again()
+        self.run_event(AccessError())
+        self.assertEqual(self.rows("select status from shop where id = %s", self.shop), [("authorize_again",)])
+
+    def test_refusal_and_new_authorization_at_the_same_moment(self) -> None:
+        """The worker waits for the row of the shop and must then see the new number."""
+        self.add()
+        claim = self.worker.claim()
+        with self.connect() as other, ThreadPoolExecutor(1) as pool:
+            with db.tenant_transaction(other, self.acme):
+                other.execute("update shop set authorization_number = authorization_number + 1")
+                failing = pool.submit(self.worker.fail, claim, AccessError())
+                deadline = time.monotonic() + 10
+                while not self.waiting() and time.monotonic() < deadline:
+                    time.sleep(0.01)
+                self.assertEqual(self.waiting(), 1)
+            failing.result(10)
+        self.assertEqual(self.rows("select status from shop where id = %s", self.shop), [("active",)])
+
+    def waiting(self) -> int:
+        with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
+            return admin.execute(
+                "select count(*) from pg_stat_activity where datname = %s and wait_event_type = 'Lock'", (self.dbname,)
+            ).fetchone()[0]
+
+    def test_fault_of_our_own_setup_does_not_stop_the_shop(self) -> None:
+        event = self.add()
+        self.reader.set(ORDER, "1001", SetupError("text"))
+        self.worker.step()
+        self.assertEqual(self.event(event, "status, attempts, error_class"), ("pending", 1, "setup"))
+        self.assertEqual(self.rows("select status from shop where id = %s", self.shop), [("active",)])
 
     def test_pause_during_a_read(self) -> None:
         # F38: whatever the read brings, the event waits, loses no try, and nothing is written.

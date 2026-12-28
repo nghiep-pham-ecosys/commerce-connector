@@ -10,13 +10,13 @@ not proven. Each issue updates its own rows, and [#9] checks that none is left.
 The claim function already covers the database part of F20 ([tests](../tests/test_router_functions.py)). The row stays
 "planned" until the budgets exist. The worker rows are tested with a fake reader, not with a platform.
 
-The worker already covers its part of F08 and F23: an access error stops the shop and never marks a row as gone
-([tests](../tests/test_worker.py), `FailureTest`, `GoneTest`). These rows stay "planned" until the tokens and the clients
-exist.
+The worker already covers its part of F23: an access error stops the shop and never marks a row as gone
+([tests](../tests/test_worker.py), `FailureTest`, `GoneTest`). The row stays "planned" until the clients exist.
 
-The intake already covers its part of F04, F05 and F26: [secrets are masked](../tests/test_secret_box.py), a webhook
-secret that was copied to another shop is refused, and personal data in a body reaches no table and no log
-([tests](../tests/test_intake.py)). These rows stay "planned" until the tokens and the mappers exist.
+The token rows are tested with a fake Shopify over TLS on this machine, not with a real shop.
+
+The intake already covers its part of F26: personal data in a body reaches no table and no log
+([tests](../tests/test_intake.py)). The row stays "planned" until the mappers exist.
 
 ## Tenants and secrets
 
@@ -25,13 +25,29 @@ secret that was copied to another shop is refused, and personal data in a body r
 | F01 | A query has no tenant filter | Another tenant's orders are shown | Forced row level security; no tenant set means no rows | [#2] | [tested](../tests/test_tenancy.py) (`TenantIsolationTest`) |
 | F02 | A new table has no policy | The table is open to every tenant | A test lists all tables and fails if a policy is missing | [#2] | [tested](../tests/test_tenancy.py) (`PolicyCheckTest`) |
 | F03 | A pooled connection keeps the last tenant | The next request reads as the wrong tenant | The tenant is set per transaction and ends with it | [#2] | [tested](../tests/test_tenancy.py) (`TenantTransactionTest`) |
-| F04 | A token appears in a log or an error | Anyone who reads the log can read the shop | Secret values have a masked text form; bodies are not logged | [#5] | planned |
-| F05 | A stored token is copied to another row | One shop's token is used for another shop | Tenant and shop are inside the encrypted text and are checked | [#5] | planned |
-| F06 | Two processes refresh a token at once | Each result retires the other; the shop is locked out | One lock per shop, also for the first token; the second caller finds the new token | [#5] | planned |
-| F07 | The answer to a refresh is lost | The new pair is unknown | Retry with the stored refresh token, which is still valid | [#5] | planned |
-| F08 | The merchant removes the access | Endless retries | The shop is paused and reported as "authorize again" | [#5] | planned |
-| F34 | Key rotation or a data migration runs without a tenant | It changes no row and reports success; after the old key is removed, no token can be read | The job goes shop by shop with the tenant set; the old key is removed only after a count | [#5] | planned |
-| F35 | Key rotation and a refresh touch one shop at once | The old token pair replaces the new one | The rotation job takes the same lock as the token provider | [#5] | planned |
+| F04 | A token appears in a log or an error | Anyone who reads the log can read the shop | Secret values have a masked text form; bodies are not logged; an error that the connector raises holds no secret, in its text or in a local variable of its traceback | [#5] | [tested](../tests/test_tokens.py) (`SecrecyTest`; `TokenTest` searches every log), [tested](../tests/test_shopify_oauth.py) (settings), [tested](../tests/test_secret_box.py) (keys) |
+| F05 | A stored token is copied to another row | One shop's token is used for another shop, or one kind of secret as another | Tenant, shop and kind are inside the encrypted text and are checked | [#5] | [tested](../tests/test_tokens.py) (`AtRestTest`) |
+| F06 | Two processes refresh a token at once | Each result retires the other; the shop is locked out | One lock per shop, also for the first token; the second caller finds the new token | [#5] | [tested](../tests/test_tokens.py) (`LockTest`, with real processes) |
+| F07 | The answer to a refresh is lost | The new pair is unknown | Retry with the stored refresh token, which is still valid; the same after a crash before the commit | [#5] | [tested](../tests/test_tokens.py) (`LostAnswerTest`) |
+| F08 | The merchant removes the access | Endless retries | The shop is stopped after one request and reported as "authorize again"; a new authorization is the way back | [#5] | [tested](../tests/test_tokens.py) (`RevokedTest`, `WorkerTest`) |
+| F34 | Key rotation or a data migration runs without a tenant | It changes no row and reports success; after the old key is removed, no token can be read | The job goes shop by shop with the tenant set; the old key is removed only after a count, and the job names the key that may go | [#5] | [tested](../tests/test_rotate_keys.py) (`RotationTest`) |
+| F35 | Key rotation and a refresh touch one shop at once | The old token pair replaces the new one | The rotation job takes the same lock as the token provider | [#5] | [tested](../tests/test_rotate_keys.py) (`RotationTest`) |
+| F57 | A slow read with the old token is refused after a new authorization | The shop is stopped again although its new token works | The worker's update holds only for the authorization number that it saw at the claim | [#5] | [tested](../tests/test_worker.py) (`FailureTest`) |
+| F58 | The client secret of the app is wrong | Every shop would wait for a new authorization that is not needed | The class `setup` never stops a shop | [#5] | [tested](../tests/test_tokens.py) (`RevokedTest`) |
+| F59 | The token endpoint answers one byte at a time, or a process freezes with the lock | All token callers of the shop wait for ever | One deadline for the whole request; Postgres ends an idle transaction | [#5] | [tested](../tests/test_platform_http.py) (`DeadlineTest`), [tested](../tests/test_tokens.py) (`LostAnswerTest`) |
+| F60 | A shop name leads to another host, or an answer redirects there | The client secret or a token goes to a stranger | The name is checked before each use; certificates are checked; no redirect is followed | [#5] | [tested](../tests/test_shopify_oauth.py) (`ShopNameTest`), [tested](../tests/test_platform_http.py) (`PlatformHttpTest`) |
+
+### Issue #5, "Done when"
+
+| Done when | Test |
+|---|---|
+| Two parallel callers cause one token request, also for the first token and during a new authorization | [`test_tokens.py`](../tests/test_tokens.py): `test_two_processes_cause_one_refresh`, `test_two_processes_cause_one_first_token` (real processes), `test_callers_during_a_new_authorization_wait_and_use_its_token` |
+| A lost answer during a refresh does not lock the shop out | `test_tokens.py`: `test_answer_lost_after_shopify_made_the_new_pair`, `test_process_killed_between_the_answer_and_the_commit` (SIGKILL), `test_database_too_slow_after_the_request` |
+| A revoked grant is reported as "authorize again", not retried for ever | `test_tokens.py`: `test_revoked_grant_stops_the_shop_after_one_request`, `test_events_wait_for_the_new_authorization_and_go_on` |
+| No token or secret appears in a log line or an error | `test_tokens.py`: `test_every_kind_of_failure`; `check_log` and `fails` in [`token_support.py`](../tests/token_support.py) search the logs and the tracebacks of all token tests; `test_no_error_shows_a_secret_in_a_traceback` in [`test_shopify_oauth.py`](../tests/test_shopify_oauth.py) and [`test_secret_box.py`](../tests/test_secret_box.py) |
+| Key rotation changes the rows of every shop; the old key is removed only after a count shows that no row uses it | [`test_rotate_keys.py`](../tests/test_rotate_keys.py): `test_every_row_of_every_shop_of_every_tenant`, `test_command`, `test_list_in_the_wrong_order_names_the_new_key_as_the_one_to_remove`, `test_one_key_means_nothing_can_be_removed` |
+| Key rotation during a refresh does not bring the old pair back | `test_rotate_keys.py`: `test_rotation_during_a_refresh`, `test_refresh_during_a_rotation` |
+| A token copied to the row of another shop is refused | `test_tokens.py`: `test_token_copied_to_another_shop_is_refused`, `test_kinds_of_one_shop_cannot_be_swapped` |
 
 ## Webhook intake
 
@@ -120,6 +136,14 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 ## Not covered
 
 - **A person with full access to the machine** can read the key and the database.
+- **A lost refresh that is not repeated in time.** Shopify keeps the stored refresh token alive for a limited time after
+  its first use ([ADR 0001](adr/0001-stack-and-tenancy.md#4-tokens-one-provider-per-shop)). If the database or this
+  connector is away for longer, the shop must be authorised again. The same holds for a lost answer to an authorization
+  code, and for a shop that asked for no token in 90 days.
+- **A process that still has the old key list during a key rotation** can write a row with the old key after the count.
+  So every process must have the new list first.
+- **A key list in the wrong order.** The rotation cannot see it. It prints the ids; a person must compare them.
+- **A WooCommerce key is not tried** when the shop is connected. The first read shows if it works ([#6]).
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.
 - **`Expect: 100-continue` with an empty body** gets no final answer from the web server. The connection is closed
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.

@@ -52,32 +52,49 @@ class SecretBox:
             except ValueError:
                 raise SecretBoxError(f"encryption key {position} is not a valid Fernet key") from None
         self._fernet = MultiFernet(fernets)
+        # In the order of the list. An id says which key is meant without showing it.
+        self.key_ids = [hashlib.sha256(key.reveal().encode()).hexdigest()[:8] for key in keys]
         # Stored next to each secret, so that a rotation can count which rows still use an old key.
-        self.key_id = hashlib.sha256(keys[0].reveal().encode()).hexdigest()[:8]
+        self.key_id = self.key_ids[0]
 
     @classmethod
     def from_environment(cls) -> "SecretBox":
-        parts = [part.strip() for part in os.environ.get(KEYS_VARIABLE, "").split(",")]
-        keys = [Secret(part) for part in parts if part]
+        keys = _keys_from_environment()
         if not keys:
             raise SecretBoxError(f"Set {KEYS_VARIABLE}: one or more Fernet keys, separated by commas, newest first.")
         return cls(keys)
 
-    def encrypt(self, secret: Secret, tenant_id: UUID, shop_id: UUID) -> bytes:
-        content = {"tenant_id": str(tenant_id), "shop_id": str(shop_id), "secret": secret.reveal()}
+    def encrypt(self, secret: Secret, tenant_id: UUID, shop_id: UUID, kind: str) -> bytes:
+        content = {"tenant_id": str(tenant_id), "shop_id": str(shop_id), "kind": kind, "secret": secret.reveal()}
         return self._fernet.encrypt(json.dumps(content).encode())
 
-    def decrypt(self, ciphertext: bytes, tenant_id: UUID, shop_id: UUID) -> Secret:
+    def decrypt(self, ciphertext: bytes, tenant_id: UUID, shop_id: UUID, kind: str) -> Secret:
+        """Only for the shop and the kind that it was encrypted for."""
+        secret, problem = self._open(ciphertext, tenant_id, shop_id, kind)
+        if secret is None:
+            raise SecretBoxError(problem)
+        return secret
+
+    def _open(self, ciphertext: bytes, tenant_id: UUID, shop_id: UUID, kind: str) -> tuple[Secret | None, str]:
+        # Returns the problem instead of raising it, so that no traceback starts where the secret is plain text.
         try:
             content = json.loads(self._fernet.decrypt(ciphertext))
         except InvalidToken:
-            raise SecretBoxError("no key in the list decrypts this secret, or it was changed") from None
+            return None, "no key in the list decrypts this secret, or it was changed"
         except ValueError:
-            raise SecretBoxError("the decrypted content is not JSON") from None
+            return None, "the decrypted content is not JSON"
         try:
-            owner, secret = (content["tenant_id"], content["shop_id"]), Secret(content["secret"])
+            owner, stored_kind = (content["tenant_id"], content["shop_id"]), content["kind"]
+            secret = Secret(content["secret"])
         except (KeyError, TypeError, ValueError):
-            raise SecretBoxError("the decrypted content does not have the expected fields") from None
+            return None, "the decrypted content does not have the expected fields"
         if owner != (str(tenant_id), str(shop_id)):
-            raise SecretBoxError("this secret was encrypted for another shop")
-        return secret
+            return None, "this secret was encrypted for another shop"
+        if stored_kind != kind:
+            return None, "this secret was encrypted as another kind"
+        return secret, ""
+
+
+def _keys_from_environment() -> list[Secret]:
+    parts = [part.strip() for part in os.environ.get(KEYS_VARIABLE, "").split(",")]
+    return [Secret(part) for part in parts if part]

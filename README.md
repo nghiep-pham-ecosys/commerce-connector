@@ -5,8 +5,9 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://github.com/nghiep-pham-ecosys) workspace.
 
 > **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
-> functions that find a shop and claim an event, the webhook intake, and the worker that applies events. Both were tested
-> with synthetic data only, not with a real shop. The worker has no client for a platform yet, so it does not start
+> functions that find a shop and claim an event, the webhook intake, the worker that applies events, the token provider
+> and the command that connects a shop. All were tested with synthetic data only, not with a real shop. The worker has
+> no client for a platform yet, so it does not start
 > ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). Everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
@@ -47,7 +48,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (intake and worker built, the rest planned)"]
+    subgraph connector["Connector (intake, worker and tokens built, the rest planned)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -168,7 +169,6 @@ Keep it in a password manager. Without it the stored secrets cannot be read.
 | `POST /webhooks/shopify` | all Shopify shops of the app |
 | `POST /webhooks/woocommerce/<key>` | one WooCommerce shop; the key is the `shop_key` of its row |
 
-- There is no command to connect a shop yet. The tests write the rows of a shop and its webhook secret themselves.
 - The intake speaks plain HTTP. A public address needs a proxy or a tunnel with HTTPS in front of it. That proxy must:
   - buffer each request completely before it passes it on, and limit the number of connections. The intake alone
     holds at most 200 connections, and a sender that drips single bytes can keep one open;
@@ -192,14 +192,57 @@ just dead-events replay --tenant <tenant-id> --error-class temporary
 - Its log names ids, topics and error classes, never data of a shop. What the classes and outcomes mean:
   [data model](docs/data-model.md#what-happened-to-an-event).
 - A shop that refuses access gets the status `authorize_again`. Its events wait and lose no try until the status is
-  `active` again. There is no command for that yet
-  ([#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)).
+  `active` again. Connect the shop again to repair it (next section).
+
+### Connect a shop
+
+```sh
+just connect own-store   --new-tenant acme --shop acme.myshopify.com
+just connect authorize   --tenant <tenant-id> --shop example-co.myshopify.com --redirect-uri <uri-of-your-app>
+just connect woocommerce --tenant <tenant-id> --url https://shop.example.com
+```
+
+| Command | For | It needs |
+|---|---|---|
+| `own-store` | a Shopify store in the organization of your app, with the app installed | the client id and secret of the app |
+| `authorize` | any other Shopify shop. It prints an address for the browser. After the approval, paste the address that the browser lands on; nothing has to answer there | the same, and a redirect address that is set in the app |
+| `woocommerce` | a WooCommerce shop with HTTPS | a REST API key with read access, and the secret of its webhooks |
+
+- The command prints the ids of the tenant and the shop. Run it again with `--tenant <id>` to authorise a shop again or
+  to change its keys. That makes the shop active, unless somebody paused it by hand.
+- Secrets are never arguments. They come from a variable, or the command asks for them without showing them.
+- The Shopify app needs the scopes `read_orders`, `read_products` and `read_inventory`. Without `read_all_orders` the
+  connector notes that it sees orders of the last 60 days only.
+- For WooCommerce the command prints the path for the webhooks. It holds the key of the shop, so keep it private. The
+  consumer key is stored, not tried.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONNECTOR_SHOPIFY_CLIENT_ID` | none | client id of the Shopify app |
+| `CONNECTOR_SHOPIFY_CLIENT_SECRET` | none | its client secret, the same as for the intake |
+| `CONNECTOR_WOOCOMMERCE_CONSUMER_KEY` | asked for | starts with `ck_` |
+| `CONNECTOR_WOOCOMMERCE_CONSUMER_SECRET` | asked for | starts with `cs_` |
+| `CONNECTOR_WOOCOMMERCE_WEBHOOK_SECRET` | asked for | letters and digits; empty keeps the stored one |
+
+### Change the encryption key
+
+1. Make a new key and put it in front: `CONNECTOR_ENCRYPTION_KEYS="<new-key>,<old-key>"`. Restart **every** process.
+2. Run `just rotate-keys`. It can be stopped and started again.
+3. The job ends with "Keep key 1 (id ...)" and "Can be removed: key 2 (id ...)". Remove a key only when it is named
+   there. Before you do, check that key 1 is the new one: with the list in the wrong order, nothing changes and the
+   **new** key is named for removal. With one key in the list, nothing can be removed. While some rows still need an
+   old key, the job says so and names no key. `just rotate-keys --count` only counts.
+
+When you change the client secret of the Shopify app, set the new one and keep the old one as
+`CONNECTOR_SHOPIFY_CLIENT_SECRET_PREVIOUS`. A token
+[belongs to the client secret that made it](https://shopify.dev/docs/apps/build/authentication-authorization/manage-credentials#rotate-your-client-secret).
+So revoke the old secret only after every shop got a new token. There is no command that checks this yet.
 
 ## Layout
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (what a platform client must offer), `model.py` (newer state only), `dead_events.py` (list and replay), `credentials.py` (stored webhook secrets), `secret_box.py` (encryption, masked secrets) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (what a platform client must offer), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |

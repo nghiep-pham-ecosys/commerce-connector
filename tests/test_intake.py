@@ -768,8 +768,8 @@ class StartCommandTest(IntakeTest):
         key = Fernet.generate_key().decode()
         environment = os.environ | {
             KEYS_VARIABLE: key,
-            intake.SHOPIFY_SECRET_VARIABLE: self.app_secret,
-            intake.SHOPIFY_PREVIOUS_SECRET_VARIABLE: self.old_app_secret,
+            credentials.SHOPIFY_SECRET_VARIABLE: self.app_secret,
+            credentials.SHOPIFY_PREVIOUS_SECRET_VARIABLE: self.old_app_secret,
             "CONNECTOR_INTAKE_PORT": str(port),
             "CONNECTOR_DB_NAME": self.dbname,
         }
@@ -798,23 +798,26 @@ class StartCommandTest(IntakeTest):
             self.assertNotIn(value, output)
 
     def test_settings_that_make_no_sense_are_refused(self) -> None:
-        only_previous = {intake.SHOPIFY_SECRET_VARIABLE: "", intake.SHOPIFY_PREVIOUS_SECRET_VARIABLE: self.app_secret}
+        only_previous = {
+            credentials.SHOPIFY_SECRET_VARIABLE: "",
+            credentials.SHOPIFY_PREVIOUS_SECRET_VARIABLE: self.app_secret,
+        }
         remote = {"CONNECTOR_DB_HOST": "db.example.com"}
         undecodable = os.fsdecode(b"abc\xff")
         cases = [
             (only_previous, "SECRET is not"),
             (remote | {"CONNECTOR_DB_APP_PASSWORD": ""}, "Set CONNECTOR_DB_APP_PASSWORD"),
             (remote | {"CONNECTOR_DB_APP_PASSWORD": undecodable}, "CONNECTOR_DB_APP_PASSWORD holds bytes"),
-            ({intake.SHOPIFY_SECRET_VARIABLE: undecodable}, "CLIENT_SECRET holds bytes"),
+            ({credentials.SHOPIFY_SECRET_VARIABLE: undecodable}, "CLIENT_SECRET holds bytes"),
             ({KEYS_VARIABLE: ""}, f"Set {KEYS_VARIABLE}"),
             ({KEYS_VARIABLE: undecodable}, "encryption key 1 is not"),
         ]
         for value in (" " + self.app_secret, self.app_secret + "\n", self.app_secret + "\t"):
-            cases.append(({intake.SHOPIFY_SECRET_VARIABLE: value}, "CLIENT_SECRET starts or ends with"))
+            cases.append(({credentials.SHOPIFY_SECRET_VARIABLE: value}, "CLIENT_SECRET starts or ends with"))
         for name in ("CONNECTOR_DB_PORT", "CONNECTOR_INTAKE_PORT"):
             for value in ("http-secret-typo", "0", "65536", "80.5", "-1", " ", "9" * 5000, "\u0661"):
                 cases.append(({name: value}, f"{name} must be a port number"))
-        valid = {KEYS_VARIABLE: Fernet.generate_key().decode(), intake.SHOPIFY_SECRET_VARIABLE: self.app_secret}
+        valid = {KEYS_VARIABLE: Fernet.generate_key().decode(), credentials.SHOPIFY_SECRET_VARIABLE: self.app_secret}
         for changes, message in cases:
             with (
                 self.subTest(message=message, variables=[*changes]),

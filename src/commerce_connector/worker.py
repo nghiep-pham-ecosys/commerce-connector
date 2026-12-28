@@ -88,6 +88,7 @@ class Claim:
     attempts: int
     waits: int
     source_updated_at: datetime | None
+    authorization_number: int  # of the shop, before the read
     read: model.Read
 
 
@@ -217,18 +218,19 @@ class Worker:
                     where s.tenant_id = e.tenant_id and s.id = e.shop_id
                       and e.tenant_id = %s and e.id = %s and e.status = 'claimed' and e.claim_token = %s
                     returning e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id,
-                              e.source_location_id, s.platform, e.read_number, clock_timestamp()
+                              e.source_location_id, s.platform, s.authorization_number, e.read_number, clock_timestamp()
                     """,
                     (tenant_id, event_id, token),
                 ).fetchone()
         if event is None:
             return None  # the lease ended before we could start
-        topic, attempts, waits, source_updated_at, source_id, location_id, platform, number, fetched_at = event
+        topic, attempts, waits, source_updated_at, source_id, location_id, *shop, number, fetched_at = event
+        platform, authorization_number = shop
         resource, after_delete = parse_topic(topic)
         read = model.Read(
             tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, number, fetched_at
         )
-        return Claim(event_id, token, topic, attempts, waits, source_updated_at, read)
+        return Claim(event_id, token, topic, attempts, waits, source_updated_at, authorization_number, read)
 
     def read(self, claim: Claim) -> State | None:
         read = claim.read
@@ -280,21 +282,29 @@ class Worker:
         """Record that the read or the apply failed. The text of the error is not used: it can hold data."""
         read = claim.read
         ending = self._ending_after(claim, error)
+        stopped = False
         with self._connect() as conn, db.tenant_transaction(conn, read.tenant_id):
             if isinstance(error, AccessError):
-                # The claim skips the shop from now on. A shop that was paused by hand stays paused.
-                conn.execute(
-                    """
-                    update shop set status = 'authorize_again'
-                    where tenant_id = %s and id = %s and status = 'active'
-                    """,
-                    (read.tenant_id, read.shop_id),
+                # The claim skips the shop from now on. A shop that was paused by hand stays paused. If the shop
+                # was authorised again since the claim, this refusal may be about the old token. The event then
+                # just waits for its next try, which notes the new number.
+                stopped = (
+                    conn.execute(
+                        """
+                        update shop set status = 'authorize_again'
+                        where tenant_id = %s and id = %s and status = 'active' and authorization_number = %s
+                        """,
+                        (read.tenant_id, read.shop_id, claim.authorization_number),
+                    ).rowcount
+                    == 1
                 )
             elif self._shop(conn, read)[0] != "active":
                 ending = self._wait_for_shop()
             self._let_go(conn, claim, ending)
-        if isinstance(error, AccessError):
+        if stopped:
             logger.error("shop %s: access refused, the shop must be authorised again", read.shop_id)
+        elif isinstance(error, AccessError):
+            logger.warning("shop %s: access refused, but the shop was stopped or authorised meanwhile", read.shop_id)
         return ending
 
     def _ending_after(self, claim: Claim, error: Exception) -> Ending:

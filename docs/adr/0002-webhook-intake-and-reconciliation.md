@@ -2,7 +2,8 @@
 
 - **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
   and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
-  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4)), which has only a fake reader until
+  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4),
+  [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), which has only a fake reader until
   [#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6). Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
@@ -238,7 +239,8 @@ how many events of which shop ended that way; the function `take_unlogged_dead` 
 |---|---|
 | temporary: timeout, network, 5xx | try again after a random time between zero and a limit that doubles from 10 s up to 1 h |
 | throttled, with a wait | waits as long as asked, plus up to a quarter as jitter. A wait above 1 h is cut to 1 h. The try is given back 50 times and counted in `waits`. After that each throttle uses up a try, so the event cannot go round for ever |
-| access refused | the shop becomes `authorize_again`, so all its events wait. The try is given back. A shop paused by hand stays `paused` |
+| access refused | the shop becomes `authorize_again`, so all its events wait. The try is given back. A shop paused by hand stays `paused`. If the shop was authorised again since the claim, its status stays as it is (see below) |
+| our own setup is at fault, for example a wrong client secret | like temporary, with the class `setup`. It never stops a shop |
 | permanent | dead at once, because another try changes nothing |
 | any other exception, in the reader or in the apply | like temporary, with the class name of the exception, never its text |
 | the shop is not active when the read ends | nothing is written, the try is given back. Somebody may have paused it because its address is wrong |
@@ -248,9 +250,12 @@ how many events of which shop ended that way; the function `take_unlogged_dead` 
 outage of about 3 h needs no person. The price: after the outage an event can wait up to 1 h for its next try, and an
 event that kills the worker does so 20 times. Reconciliation repairs a shop earlier than that.
 
-**Open for [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5).** A slow read with the old token can
-fail after the shop was authorised again, and would set it back to `authorize_again`. The step that stores a new token
-must cover this.
+**A late refusal of an old token.** A slow read with the old token can fail after the shop was authorised again. It must
+not set the shop back to `authorize_again`. So each new authorization raises `shop.authorization_number`. The claim notes
+the number, and the refusal counts only if it is still the same. The check is part of the update of the shop row, so
+there is no gap between the two. If the new token is refused as well, the next claim notes the new number and that
+refusal counts. A refresh does not raise the number: a token that is refreshed and refused in every read would
+otherwise never stop the shop.
 
 These numbers are starting values. A dead event can be replayed for one tenant or one shop
 (`python -m commerce_connector.dead_events`): it gets all its tries again. A replay is safe, because the worker reads
@@ -379,6 +384,10 @@ These points were open on 2026-12-28. The design does not depend on one reading 
 | Access to orders for a new custom app | **Contradictory.** A [changelog post](https://shopify.dev/changelog/posts/new-custom-apps-must-enable-access-to-protected-customer-data) says that apps created since 2026-12-10 must enable it; the [authentication overview](https://shopify.dev/docs/apps/build/authentication-authorization) still says it is automatic | treats an access error as a setup fault; #9 checks it |
 | Authorization code grant on an own development store before a distribution method is chosen | **Not confirmed** | tested against the fake server first |
 | WooCommerce behaviour | **Read in docs and source, not tested** on a running shop | the fake server copies the documented behaviour; a real shop may differ |
+| How long Shopify signs webhooks with the old client secret | **Contradictory.** The [page on webhooks](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries) says up to 1 hour; the [page on credentials](https://shopify.dev/docs/apps/build/authentication-authorization/manage-credentials#rotate-your-client-secret) says until the old secret is revoked | accepts both secrets as long as both are set |
+| How long a lost refresh can be repeated | **Contradictory.** The [text](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#token-refresh) says until the new token is used, at most 30 days; a comment in the [sample code](https://shopify.dev/docs/apps/build/authentication-authorization/authenticate-standalone-apps) speaks of one hour | the worker tries again within seconds; after an `invalid_grant` a person authorises again |
+| Encoding of the callback signature | Hex, but only in the [sample code](https://shopify.dev/docs/apps/build/authentication-authorization/authenticate-standalone-apps#verify-the-hmac), not in the text | accepts hex only |
+| Status and format of `app_not_installed` and `shop_not_permitted` | **Not documented**; the [page](https://shopify.dev/docs/apps/build/authentication-authorization/client-credentials-grant) shows only a text | looks for the two words in any 4xx answer |
 | WooCommerce stock change and product modified time | **Not confirmed** | full stock comparison |
 
 ## Consequences
