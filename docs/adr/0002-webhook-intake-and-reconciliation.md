@@ -3,10 +3,11 @@
 - **Status:** Accepted. Built: the intake of sections 1 and 2 ([#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3)),
   and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4),
-  [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), and the Shopify client of section 5
-  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The mappers of
+  [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), and the platform clients of section 5
+  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6),
+  [#16](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16)). The mappers of
   [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) are built too, so the worker processes the
-  events of Shopify shops. Everything else is planned.
+  events of both platforms. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -308,11 +309,13 @@ The numbers are starting values, not measured results. They are settings.
   [`modified_after`](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) with
   `dates_are_gmt`, always in UTC.
 - **The cursor uses the platform's clock.** It is the newest source time on the first page, never our own time.
-  It is saved only when the run is complete. An empty first page keeps the old cursor.
+  It is saved only when the run is complete. An empty first page keeps the old cursor. WooCommerce lists come oldest
+  first, so there it is the newest source time of the whole run.
 - **The first load has no cursor.** It reads slices of time, newest first, and saves its progress after each complete
   slice. After a crash it goes on from there. The newest slice sets the cursor.
 - **Newest first.** If an item changes while pages are read, the others move back. A row is then read twice, not
-  skipped. A delete can still cause a skip; the full comparison catches it.
+  skipped. A delete can still cause a skip; the full comparison catches it. For WooCommerce the order is **oldest
+  first**, with an overlap that shows a skip ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
 - **Long lists are split by time.** Shopify stops paging
   [at 25,000 objects](https://shopify.dev/docs/api/usage/limits).
 - **Stock is always compared in full.** WooCommerce has
@@ -369,7 +372,7 @@ are starting values.
   A page that repeats its cursor or brings nothing new ends the read with an error. If the resource changes between two
   pages of its children, the read fails and is tried again: a list made of two states could hide a child.
 - **WooCommerce.** No API rate limit is documented on the [REST API page](https://developer.woocommerce.com/docs/apis/rest-api/), and a host may set one. The client uses its own
-  low limit per shop and obeys 429 and `Retry-After`.
+  low limit per shop and obeys 429 and `Retry-After`. Details: [ADR 0004](0004-woocommerce-client.md).
 - **Ask for less.** Shopify queries name no personal field. WooCommerce calls use
   [`_fields`](https://developer.wordpress.org/rest-api/using-the-rest-api/global-parameters/) to limit the answer, and
   the mapper drops every field that is not on its list.

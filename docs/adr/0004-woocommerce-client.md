@@ -1,0 +1,131 @@
+# ADR 0004: How the WooCommerce client reads a shop
+
+- **Status:** Accepted. Built and tested with a fake server
+  ([#16](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16)), not with a real shop.
+- **Date:** 2026-12-28
+- **Issue:** [#16](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16)
+- **Links checked:** 2026-12-28. Source links point to release 11.4.1
+
+## Context
+
+- A WooCommerce shop is a WordPress site on a server of its owner. Plugins, a proxy or a maintenance page can answer in
+  place of the [REST API](https://developer.woocommerce.com/docs/apis/rest-api/), also with the status 200.
+- The documentation names no rate limit, no order that is stable while rows change, and no list of error codes. These
+  points were read in the [source](https://github.com/woocommerce/woocommerce/tree/11.4.1/plugins/woocommerce/includes/rest-api/Controllers).
+- Lists have pages and offsets, but no cursor.
+
+## Decision
+
+### 1. "Does not exist" needs two answers
+
+An id counts as not existing only if
+
+1. the read by id gives **404 with the code of this resource** (`woocommerce_rest_shop_order_invalid_id` or
+   `woocommerce_rest_product_invalid_id`), and
+2. the list, asked for this one id with every status, answers **200 with no row and `X-WP-Total: 0`**.
+
+The first answer alone is not enough. WooCommerce gives it also for an order or product that exists but
+[cannot be loaded](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-order-factory.php),
+and for a product even if the key was deleted: an
+[unknown key](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-rest-authentication.php)
+is no error of its own, the request goes on without a user. The list needs a valid key, and its total comes from the
+database.
+
+An order or product in the trash is not missing. It is found by its id, with the status `trash`.
+
+Every other answer is an error. The body is never shown in it, only the status and a code that has the form of a REST
+code:
+
+| Answer | Error |
+|---|---|
+| 401 or 403 with a code that WooCommerce uses for keys and rights | the shop stops with `authorize_again` |
+| 401, 403 or 404 with another code or none, a redirect, a page in HTML, a PHP notice in front of the JSON, a field that is missing | temporary |
+| 429; 502, 503 or 504 with `Retry-After` | throttled; the try is given back |
+| other 5xx, a timeout, no connection | temporary |
+| 400 with a REST code | `setup`: our request is wrong |
+
+### 2. Reads by id
+
+- **Product.** The id of a variation leads to its parent. All pages of the variations are read. Prices name no currency,
+  so the [currency of the shop](https://woocommerce.github.io/woocommerce-rest-api-docs/#retrieve-current-currency) is
+  read each time. The user of the key needs the right `manage_woocommerce` for that.
+  If the shop does not show all variations, the one that was asked for is added to the list, unless it is in the trash.
+- **Stock.** One request, for the product or the variation itself. If `manage_stock` is `"parent"`, the quantity is the
+  one of the parent.
+- **Order.** One request. Amounts are asked for with `dp=6`, the precision that WooCommerce calculates with.
+- Only named fields leave the client. [`_fields`](https://developer.wordpress.org/rest-api/using-the-rest-api/global-parameters/)
+  cannot look into a list, so lines and refunds come with free text. The client drops it.
+
+### 3. Lists: oldest first, with an overlap that proves itself
+
+A list is sorted by `id` (by creation) or by `modified` (by update), **ascending**. New and changed objects then come at
+the end, in front of the reader. Only rows that go away can hide another one, because all rows behind them move up.
+
+- Each page starts ten rows before the end of the last one (`offset`, 100 rows for each page).
+- The first row of a page must be one that was read before, and in a list by update it must be unchanged. Then nothing
+  between the two pages was skipped.
+- If it is not, the page is not used. The place goes back by 90 rows, and `next()` raises a temporary error. The next
+  call goes on from there.
+- `X-WP-Total` counts objects that the shop cannot show, but the page leaves them out. Such a page is marked `hidden`:
+  the list is not whole, and a missing id proves nothing. In a product, the list of variations is then incomplete.
+- A page is checked completely before the place moves. So any error can be followed by the same page again.
+
+A list ends in every case: after more than 10 pages of a changing or wrong list it is a permanent error, and a list that
+hands out 25,000 objects is an error too, never a whole list.
+
+**For the comparison ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)):** the newest source time
+is on the last page. The cursor is the newest time of the whole run.
+
+### 4. One pace for each shop
+
+A request starts at the earliest 0.5 s after the start of the last one, whichever process sent that. The table
+`request_pace` holds one time for each shop: before it, nobody sends a request. One statement checks and moves it. No
+connection, transaction or lock is open during a wait or a request.
+
+- A pause that the shop asks for moves the same time, so all processes keep it. It is never made shorter, and it is
+  at most 24 h. A 429 without `Retry-After` counts as 10 s.
+- One request waits up to 5 s for its turn. Longer waits raise `ThrottledError`, and the worker gives the try back.
+- The table holds no state of a request, so a process that dies leaves nothing behind.
+
+### 5. The key goes into the header only
+
+HTTP Basic over HTTPS. WooCommerce would also accept the key
+[in the address](https://woocommerce.github.io/woocommerce-rest-api-docs/#authentication-over-https), but addresses end
+up in logs. If a server drops the `Authorization` header, the shop stops with `authorize_again`. No redirect is followed.
+
+## Rejected options
+
+| Option | Why not |
+|---|---|
+| The tables of the Shopify budget ([ADR 0003](0003-shopify-cost-budget.md)) with a cost of one | a bucket allows a burst, which a small server cannot take, and there is no answer that corrects the count |
+| Newest first | every change moves rows, and nothing shows that a row was skipped |
+| `page` without an overlap | one deleted order hides another one |
+| Read all ids first | many requests before the first result, and the ids change too |
+| The field `variations` of a product | it comes from a cache and holds only published and private ones |
+| The body of an error in the log | plugins write anything into it |
+
+## Consequences
+
+- A resource that does not exist costs two requests, a simple product two, a variable product at least three.
+- Ten of a hundred rows of each page are read twice.
+- The pace limits the start of requests, not how many run at once. If a shop needs longer than 0.5 s for an answer, two
+  processes can ask it at the same time.
+
+## Known limits
+
+- An order or product **in the trash** that cannot be loaded looks as if it did not exist: the list does not count the
+  trash. The same holds for a **variation** that cannot be loaded, because the list of products does not count variations.
+- After a variation was deleted, a read of its id is empty. The worker finds the parent through the stored variant.
+- An object that was hidden from the list (in the trash) and comes back behind the reader is not in this list. The
+  event or the next run brings it.
+- On shops that keep orders in the posts table, `modified` is sorted by the local time of the shop. In the hour when the
+  clock goes back, the order of a list by update is not the order of GMT. Products always work this way.
+- `id` as the second key for equal times was read in release 11.4.1 only. Older releases may order them in another way.
+- An answer above 1 MiB is an error. No order or page of that size was tested.
+- The price of one unit is a number that PHP calculated. It is no float here, but it was one there. The mapper should
+  use `subtotal` and `total`.
+
+## Revisit when
+
+- a real shop answers in another way ([#9](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/9));
+- the comparison of a large shop takes all turns from the worker of the same shop.

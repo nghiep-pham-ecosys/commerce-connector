@@ -1,5 +1,5 @@
-"""From a signed webhook to the common model: the intake, the worker, the Shopify client and the mapper, with a real
-Postgres and the fake Shopify."""
+"""From an event to the common model: the worker, the clients and the mappers, with a real Postgres and fake shops. For
+Shopify it starts with the signed webhook."""
 
 import base64
 import hashlib
@@ -12,17 +12,22 @@ from unittest import mock
 from uuid import UUID
 
 from commerce_connector import db, intake, readers, woocommerce_mapper
-from commerce_connector.credentials import SHOPIFY_SECRET_VARIABLE
+from commerce_connector.credentials import SHOPIFY_PREVIOUS_SECRET_VARIABLE, SHOPIFY_SECRET_VARIABLE
 from commerce_connector.mapping import MappingError
 from commerce_connector.reader import NoReaderError, ReadRequest, Resource
 from commerce_connector.readers import MappedReader, PlatformReaders
-from commerce_connector.secret_box import KEYS_VARIABLE
+from commerce_connector.secret_box import KEYS_VARIABLE, SecretBoxError
 from commerce_connector.shopify_client import Record
 from commerce_connector.shopify_oauth import CLIENT_ID_VARIABLE
 from commerce_connector.worker import Settings, Worker
+from leaks import MARK
 from platform_orders import PERSONAL, shopify_order, woocommerce_product, woocommerce_variation
-from shopify_data import TITLE, item, product
+from shopify_data import TITLE, item
+from shopify_data import product as shopify_product
+from test_woocommerce_client import ClientTest
 from token_support import TokenTest
+from woocommerce_data import PERSON, product, variation
+from woocommerce_data import TITLE as MUG
 
 ACME = "acme.myshopify.com"
 
@@ -33,7 +38,7 @@ class EndToEndTest(TokenTest):
         self.shop = self.connected("acme")
         self.fake.store(ACME).objects = {
             "orders": [shopify_order()],
-            "products": [product()],
+            "products": [shopify_product()],
             "inventoryItems": [item()],
         }
         environment = {
@@ -145,15 +150,129 @@ class EndToEndTest(TokenTest):
         self.assertNotIn(PERSONAL, log)
         self.assertEqual(self.as_tenant(self.acme, "select total from shop_order"), [(Decimal(45),)])
 
-    def test_shop_of_a_platform_without_a_reader_waits(self) -> None:
-        self.as_tenant(self.acme, "update shop set status = 'paused'")
-        self.add_event(self.acme, self.add_shop(self.acme, "woo"), "D1")
-        self.worker.step()
-        self.assertEqual(self.ends("status, error_class, attempts"), [("pending", "no_reader", 0)])
+
+class WooCommerceEndToEndTest(ClientTest):
+    """Without any setting of Shopify, as in an installation that has WooCommerce shops only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.store.products += [
+            product(502, kind="variable"),
+            variation(601, parent=502),
+            variation(602, parent=502, price="15.5"),
+        ]
+        with self.environment():
+            self.reader = readers.from_environment(self.woo.http(), self.dbname)
+        self.real = Worker(self.reader, Settings(backoff_base=0.001), self.dbname)
+        self.deliveries = 0
+
+    def environment(self, **more: str):
+        empty = dict.fromkeys((CLIENT_ID_VARIABLE, SHOPIFY_SECRET_VARIABLE, SHOPIFY_PREVIOUS_SECRET_VARIABLE), "")
+        return mock.patch.dict(os.environ, {KEYS_VARIABLE: self.key.reveal()} | empty | more)
+
+    def event(self, topic: str, number: int, shop: UUID | None = None) -> None:
+        self.deliveries += 1
+        stored = self.add_event(self.acme, shop or self.shop, f"D{self.deliveries}")
+        self.as_tenant(
+            self.acme,
+            "update raw_event set topic = %s, source_id = %s, source_updated_at = null where id = %s",
+            (topic, str(number), stored),
+        )
+
+    def last(self) -> tuple:
+        return self.events("status, outcome, error_class, attempts")[-1]
+
+    def test_order(self) -> None:
+        self.event("order.updated", 1001)
+        self.assertTrue(self.real.step())
+        self.assertEqual(self.last(), ("done", "applied", None, 1))
+        columns = "source_id, order_number, source_status, total, currency, total_refunded, gone_at"
+        self.assertEqual(
+            self.as_tenant(self.acme, f"select {columns} from shop_order"),
+            [("1001", "1001", "processing", Decimal("16.453333"), "USD", Decimal("1.5"), None)],
+        )
+        columns = "source_id, source_variant_id, sku, title, quantity, unit_price, currency"
+        self.assertEqual(
+            self.as_tenant(self.acme, f"select {columns} from order_line order by source_id"),
+            [(str(one), "501", "SKU-7788", MUG, 2, Decimal("4.1133335"), "USD") for one in (1001000, 1001001)],
+        )
+        with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
+            for (table,) in admin.execute("select tablename from pg_tables where schemaname = 'public'").fetchall():
+                with self.subTest(table=table):
+                    self.assertNotIn(PERSON, str(admin.execute(f"select t::text from {table} t").fetchall()))
+
+    def test_event_of_a_variation_and_the_delete_of_its_product(self) -> None:
+        stored = """
+            select p.source_id, p.gone_at is null, v.source_id, v.price, v.currency, v.gone_at is null
+            from product p join variant v on v.product_id = p.id order by 3
+        """
+        self.event("product.updated", 602)
+        self.real.step()
+        self.assertEqual(self.last(), ("done", "applied", None, 1))
+        self.assertEqual(
+            self.as_tenant(self.acme, stored),
+            [("502", True, "601", Decimal("12.34"), "USD", True), ("502", True, "602", Decimal("15.5"), "USD", True)],
+        )
+        del self.store.products[3]
+        self.event("product.deleted", 602)
+        self.real.step()
+        self.assertEqual([(row[1], row[5]) for row in self.as_tenant(self.acme, stored)], [(True, True), (True, False)])
+        # The product goes without the trash, so only its other variation sends an event.
+        del self.store.products[1:]
+        self.event("product.deleted", 601)
+        self.real.step()
+        self.assertEqual(self.last()[:2], ("done", "gone"))
+        rows = self.as_tenant(self.acme, stored)
+        self.assertEqual([(row[1], row[5]) for row in rows], [(False, False), (False, False)])
+
+    def test_deleted_order_needs_a_proof(self) -> None:
+        live = "select gone_at is null from shop_order"
+        self.event("order.updated", 1001)
+        self.real.step()
+        self.store.orders.clear()
+        self.event("order.deleted", 1001)
+        for fault in ((404, b"<html>Not found</html>", {}), (200, b"<html>Maintenance</html>", {})):
+            self.woo.faults = [fault]
+            self.real.step()
+            self.assertEqual(self.last()[:3], ("pending", None, "temporary"))
+            self.assertEqual(self.as_tenant(self.acme, live), [(True,)])
+            self.as_tenant(self.acme, "update raw_event set next_attempt_at = now() - interval '1 minute'")
+        self.real.step()
+        self.assertEqual(self.last()[:2], ("done", "gone"))
+        self.assertEqual(self.as_tenant(self.acme, live), [(False,)])
+
+    def test_real_worker_process_without_shopify(self) -> None:
+        shopify = self.add_shopify("example-co")
+        self.event("orders/updated", 1001, shopify)
+        self.event("order.updated", 1001)
+        process = self.start_script("reader_process.py", str(self.woo.port), self.woo.authority, shopify=False)
+        self.go(process)
+        self.wait_for(lambda: "done" in [status for (status,) in self.events("status")], 30)
+        self.wait_for(lambda: "no_reader" in [kind for (kind,) in self.events("error_class")], 30)
+        process.send_signal(signal.SIGTERM)
+        _, log = process.communicate(timeout=20)
+        self.assertEqual(process.returncode, 0, log)
+        self.assertEqual(log.count("Shopify is not set up"), 1, log)
+        query = "select status, error_class, attempts from raw_event where shop_id = %s"
+        self.assertEqual(self.as_tenant(self.acme, query, (shopify,)), [("pending", "no_reader", 0)])
+        self.assertEqual(self.as_tenant(self.acme, "select count(*) from shop_order"), [(1,)])
+        for hidden in (MARK, PERSON, MUG, *self.packed):
+            self.assertNotIn(hidden, log)
+
+    def test_half_of_the_settings_of_shopify_is_an_error(self) -> None:
+        for name, value in (
+            (CLIENT_ID_VARIABLE, "client-1"),
+            (SHOPIFY_SECRET_VARIABLE, "secret"),
+            (SHOPIFY_PREVIOUS_SECRET_VARIABLE, "secret"),
+        ):
+            with self.subTest(name), self.environment(**{name: value}), self.assertRaises(db.SettingsError):
+                readers.from_environment(self.woo.http(), self.dbname)
+        with self.environment(**{KEYS_VARIABLE: ""}), self.assertRaises(SecretBoxError):
+            readers.from_environment(self.woo.http(), self.dbname)
 
 
 class InterfaceTest(TokenTest):
-    """What the client of issue #16 has to return, shown with a stand-in for it."""
+    """What a client has to return, shown with a stand-in for it."""
 
     def request(self, resource: Resource, source_id: str, platform: str = "woocommerce") -> ReadRequest:
         return ReadRequest(self.acme, UUID(int=1), platform, resource, source_id)

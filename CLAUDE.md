@@ -17,7 +17,7 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 | `just db-up`, `just db-down` | start and stop Postgres on `127.0.0.1:55440`; the volume stays |
 | `just db-migrate` | create the roles and the development database, apply the migrations |
 | `just intake` | start the webhook intake on `127.0.0.1:8080`; needs the variables in the README |
-| `just worker` | start the event worker; needs the variables in the README. Only Shopify until #16 |
+| `just worker` | start the event worker; needs the variables in the README. Without the Shopify ones it serves only WooCommerce |
 | `just connect own-store\|authorize\|woocommerce` | connect a shop or authorise it again; asks for secrets, never takes them as arguments |
 | `just rotate-keys` | encrypt all stored secrets with the newest key, then count what still needs an old one |
 | `just dead-events list\|replay --shop <id>` | show or retry the events that ran out of tries |
@@ -49,6 +49,12 @@ A multi-tenant connector that keeps orders and stock in step between online shop
   names the field, never its value, and never a default.
 - Status values live only in `statuses.py`. A new platform needs a client, a mapper and one line in `readers.py`.
 - Which total and which quantity we use: `docs/data-model.md`, "Which total".
+
+## WooCommerce rules
+
+- Send a request only through `woocommerce_client.WooCommerceClient`: it keeps the pace and checks every answer.
+- Status 200 proves nothing, and 404 alone never means "does not exist" ([ADR 0004](docs/adr/0004-woocommerce-client.md)).
+- A new field goes into the lists at the top of the client and into `FieldTest`. Never put a key into an address.
 
 ## Ship
 

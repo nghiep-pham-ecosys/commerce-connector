@@ -6,10 +6,9 @@ Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://
 
 > **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
 > functions that find a shop and claim an event, the webhook intake, the worker that applies events, the token provider,
-> the command that connects a shop, the Shopify client with a cost budget per shop, and the mappers of both platforms.
-> The worker processes the events of Shopify shops. All were tested with synthetic data and a fake server only, not with
-> a real shop. The client for WooCommerce ([#16](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16)) and
-> everything else below is planned; until then the events of WooCommerce shops wait.
+> the command that connects a shop, the Shopify client with a cost budget per shop, the WooCommerce client with a shared
+> pace per shop, and the mappers of both platforms. The worker processes the events of both. All were tested with
+> synthetic data and fake servers only, not with a real shop. Everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -49,7 +48,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (built, except reconciliation and the WooCommerce client)"]
+    subgraph connector["Connector (built, except reconciliation)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -90,6 +89,7 @@ flowchart LR
 | [ADR 0001](docs/adr/0001-stack-and-tenancy.md) | Which tools, how tenants are kept apart, how tokens are kept |
 | [ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md) | How events come in, and why the copy ends up correct |
 | [ADR 0003](docs/adr/0003-shopify-cost-budget.md) | How all processes share the cost budget of a Shopify shop |
+| [ADR 0004](docs/adr/0004-woocommerce-client.md) | How a WooCommerce shop is read, and what proves that something does not exist |
 | [Data model](docs/data-model.md) | Which tables and fields, and what is left out |
 | [Failure modes](docs/failure-modes.md) | What can go wrong, the answer, and the test or the issue that brings it |
 
@@ -188,8 +188,10 @@ just dead-events replay --shop <shop-id>                 # give these events all
 just dead-events replay --tenant <tenant-id> --error-class temporary
 ```
 
-- It needs `CONNECTOR_ENCRYPTION_KEYS`, `CONNECTOR_SHOPIFY_CLIENT_ID` and `CONNECTOR_SHOPIFY_CLIENT_SECRET`. Without
-  them it does not start and claims nothing.
+- It needs `CONNECTOR_ENCRYPTION_KEYS`, and for Shopify also `CONNECTOR_SHOPIFY_CLIENT_ID` and
+  `CONNECTOR_SHOPIFY_CLIENT_SECRET`. Without the keys, or with only one of the two Shopify settings, it does not start
+  and claims nothing. With none of the Shopify settings it says so once and serves WooCommerce shops only. The events of
+  Shopify shops then wait and lose no try.
 - One process works on one event at a time. Several processes can run side by side.
 - SIGTERM or Ctrl-C stops it after the current event. A second signal stops it at once; the event comes back when its
   lease of 2 minutes ends.
@@ -210,7 +212,7 @@ just connect woocommerce --tenant <tenant-id> --url https://shop.example.com
 |---|---|---|
 | `own-store` | a Shopify store in the organization of your app, with the app installed | the client id and secret of the app |
 | `authorize` | any other Shopify shop. It prints an address for the browser. After the approval, paste the address that the browser lands on; nothing has to answer there | the same, and a redirect address that is set in the app |
-| `woocommerce` | a WooCommerce shop with HTTPS | a REST API key with read access, and the secret of its webhooks |
+| `woocommerce` | a WooCommerce shop with HTTPS | a REST API key with read access of a user who may manage the shop (an administrator or shop manager), and the secret of its webhooks |
 
 - The command prints the ids of the tenant and the shop. Run it again with `--tenant <id>` to authorise a shop again or
   to change its keys. That makes the shop active, unless somebody paused it by hand.
@@ -218,7 +220,8 @@ just connect woocommerce --tenant <tenant-id> --url https://shop.example.com
 - The Shopify app needs the scopes `read_orders`, `read_products` and `read_inventory`. Without `read_all_orders` the
   connector notes that it sees orders of the last 60 days only.
 - For WooCommerce the command prints the path for the webhooks. It holds the key of the shop, so keep it private. The
-  consumer key is stored, not tried.
+  consumer key is stored, not tried. The connector sends it only in the `Authorization` header, so the web server must
+  pass that header on to WordPress. The shop needs permalinks other than "Plain".
 
 | Variable | Default | Meaning |
 |---|---|---|
@@ -246,7 +249,7 @@ So revoke the old secret only after every shop got a new token. There is no comm
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (the common model, and what a reader must keep), `readers.py` (client plus mapper for each platform), `mapping.py`, `shopify_mapper.py`, `woocommerce_mapper.py` (from platform data to the common model), `statuses.py` (all status values), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `shopify_client.py` (reads by id and lists), `shopify_queries.py` (its queries), `budget.py` (the cost budget of a shop), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (the common model, and what a reader must keep), `readers.py` (client plus mapper for each platform), `mapping.py`, `shopify_mapper.py`, `woocommerce_mapper.py` (from platform data to the common model), `statuses.py` (all status values), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `shopify_client.py` (reads by id and lists), `shopify_queries.py` (its queries), `budget.py` (the cost budget of a Shopify shop), `woocommerce_client.py` (reads by id and lists), `request_pace.py` (the pace of requests to a WooCommerce shop), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |

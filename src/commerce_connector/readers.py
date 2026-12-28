@@ -5,22 +5,23 @@ A platform needs two things:
     client.read(request, timeout_seconds) -> a `mapping.Record`, or None if the resource does not exist
     to_model(resource, record) -> Order, Product or Stock
 
-`shopify_client` with `shopify_mapper` is the example. The client for WooCommerce (issue #16) gets its line with
-`woocommerce_mapper` in `from_environment`.
+A new platform gets its line in `from_environment`.
 """
 
 import logging
 from collections.abc import Callable, Mapping
 from typing import Protocol
 
-from commerce_connector import shopify_mapper
+from commerce_connector import db, shopify_mapper, woocommerce_mapper
+from commerce_connector.credentials import SHOPIFY_PREVIOUS_SECRET_VARIABLE, SHOPIFY_SECRET_VARIABLE
 from commerce_connector.mapping import MappingError, Record
 from commerce_connector.platform_http import PlatformHttp
 from commerce_connector.reader import NoReaderError, Reader, ReadRequest, Resource, State
 from commerce_connector.secret_box import SecretBox
 from commerce_connector.shopify_client import ShopifyClient
-from commerce_connector.shopify_oauth import ShopifyApp
+from commerce_connector.shopify_oauth import CLIENT_ID_VARIABLE, ShopifyApp
 from commerce_connector.tokens import TokenProvider
+from commerce_connector.woocommerce_client import WooCommerceClient
 
 logger = logging.getLogger("commerce_connector.readers")
 
@@ -62,6 +63,16 @@ class PlatformReaders:
 
 
 def from_environment(http: PlatformHttp | None = None, dbname: str | None = None) -> PlatformReaders:
-    """Raises SettingsError or SecretBoxError if a setting is missing."""
-    tokens = TokenProvider(SecretBox.from_environment(), ShopifyApp.from_environment(), http, dbname=dbname)
-    return PlatformReaders({"shopify": MappedReader(ShopifyClient(tokens), shopify_mapper.to_model)})
+    """WooCommerce needs only the encryption keys. Shopify is left out if none of its settings is there.
+
+    Raises SettingsError or SecretBoxError if a setting is missing, also if only a part of Shopify's is there.
+    """
+    box, names = SecretBox.from_environment(), (CLIENT_ID_VARIABLE, SHOPIFY_SECRET_VARIABLE)
+    configured = any(db.text_setting(name) for name in (*names, SHOPIFY_PREVIOUS_SECRET_VARIABLE))
+    tokens = TokenProvider(box, ShopifyApp.from_environment() if configured else None, http, dbname=dbname)
+    found: dict[str, Reader] = {"woocommerce": MappedReader(WooCommerceClient(tokens), woocommerce_mapper.to_model)}
+    if configured:
+        found["shopify"] = MappedReader(ShopifyClient(tokens), shopify_mapper.to_model)
+    else:
+        logger.warning("Shopify is not set up: the events of Shopify shops wait until %s and %s are set", *names)
+    return PlatformReaders(found)
