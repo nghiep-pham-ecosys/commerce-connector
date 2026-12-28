@@ -53,6 +53,9 @@ PER_PAGE = 100  # the most that WooCommerce allows
 # requests before we have to go back.
 OVERLAP = 10
 MAX_OBJECTS = 25_000  # our own limit for one list; the time of a request grows with its offset
+# So much earlier than a row before it may a row of a list by update be: WordPress asks for the time twice, once in GMT
+# and once in local time.
+SLACK = timedelta(seconds=5)
 MAX_TROUBLES = 10  # so often one list may change too much under our hands
 MAX_REFUSALS = 3  # credentials for one request; the provider normally ends this earlier
 # WooCommerce itself rounds to six decimals (WC_ROUNDING_PRECISION). Without `dp` it cuts to the setting of the shop.
@@ -139,7 +142,7 @@ class TooManyObjects(PermanentError):
 
 
 class UnstableList(PermanentError):
-    """The list changed too often under our hands. Start a new one, better with a shorter span of time."""
+    """Too many pages of the list could not be used. The text names the last cause."""
 
 
 @dataclass(frozen=True)
@@ -151,14 +154,19 @@ class Query:
     fields: Fields
     by_id: bool  # by id, else by the time of the last change
     dp: bool = False
+    span: bool = True  # False: only the whole list, without `start` and `end`
 
 
+# For a list by update: the time in the zone of the shop. Only `_Pages` uses it.
+_LOCAL = _fields("date_modified")
 # The time of `start` and `end` is the creation for a list by creation, and the last change for a list by update. A
-# list by creation goes by id, which never changes.
+# list by creation goes by id, which never changes. Products have no span there: WordPress gives a draft that was never
+# published no creation time in GMT, and a filter by time then leaves it out without a word.
+# https://github.com/WordPress/WordPress/blob/7.0/wp-includes/post.php (`date_floating`)
 ORDERS_BY_CREATION = Query("OrdersByCreation", "orders", ORDER_IN_A_LIST, by_id=True, dp=True)
-ORDERS_BY_UPDATE = Query("OrdersByUpdate", "orders", ORDER_IN_A_LIST, by_id=False, dp=True)
-PRODUCTS_BY_CREATION = Query("ProductsByCreation", "products", PRODUCT, by_id=True)
-PRODUCTS_BY_UPDATE = Query("ProductsByUpdate", "products", PRODUCT, by_id=False)
+ORDERS_BY_UPDATE = Query("OrdersByUpdate", "orders", ORDER_IN_A_LIST | _LOCAL, by_id=False, dp=True)
+PRODUCTS_BY_CREATION = Query("ProductsByCreation", "products", PRODUCT, by_id=True, span=False)
+PRODUCTS_BY_UPDATE = Query("ProductsByUpdate", "products", PRODUCT | _LOCAL, by_id=False)
 LISTINGS = (ORDERS_BY_CREATION, ORDERS_BY_UPDATE, PRODUCTS_BY_CREATION, PRODUCTS_BY_UPDATE)
 
 
@@ -227,9 +235,13 @@ class WooCommerceClient:
         children, complete = (), True
         if product["type"] not in WITHOUT_VARIATIONS:
             children, complete = self._variations(reading, product["id"])
-            # The list hides something. We have this one, and without it the event would be tried again for nothing.
+            # If the list hides something, add the one that we have. Without it the event would be tried again for
+            # nothing.
             unseen = asked is not product and number not in [child["id"] for child in children]
-            if not complete and unseen and asked["status"] != "trash":
+            if unseen and asked["status"] != "trash":
+                if complete:
+                    # A whole list without it would mark it as gone. If it is, the next try gets a proof.
+                    raise TemporaryError("the variation that was asked for exists, but it is not in the list")
                 children += ({name: asked[name] for name in VARIATION},)
         return Record(product, children, complete, reading.currency())
 
@@ -253,10 +265,13 @@ class WooCommerceClient:
     ) -> "Listing":
         """All objects from `start` up to, but not including, `end`; the oldest first. The trash is not in it.
 
-        `query` is one of `LISTINGS`.
+        `query` is one of `LISTINGS`. An id that is missing in a whole list may still exist, for example an order with
+        a status that WooCommerce leaves out (ADR 0004, "Known limits"). Only `read` proves that it does not.
         """
         if query not in LISTINGS:
             raise ValueError("this query is not a listing")
+        if not query.span and (start or end):
+            raise ValueError("this list has no span of time, because it would leave out drafts")
         return Listing(self, tenant_id, shop_id, query, _time_filter(query, start, end), page_timeout_seconds)
 
 
@@ -292,11 +307,12 @@ class Listing:
         more = self._filter | ({"dp": DECIMALS} if query.dp else {})
         rows, total = reading.page(query.path, query.fields, self._pages, **more)
         hidden = _hidden(rows, total, self._pages.offset)
-        records = tuple(Record(row, complete=self._complete(row)) for row in self._pages.take(rows, total))
+        records = tuple(self._record(row) for row in self._pages.take(rows, total))
         return Page(records, self._pages.finished, hidden)
 
-    def _complete(self, row: dict) -> bool:
-        return self._query.path == "products" and row["type"] in WITHOUT_VARIATIONS
+    def _record(self, row: dict) -> Record:
+        complete = self._query.path == "products" and row["type"] in WITHOUT_VARIATIONS
+        return Record({name: value for name, value in row.items() if name not in _LOCAL}, complete=complete)
 
 
 class _Reading:
@@ -324,7 +340,8 @@ class _Reading:
         """The answer "invalid ID" alone proves too little.
 
         A shop gives it also for an order that it cannot load, and for a product even without a valid key. The list
-        needs the key, and its total comes straight from the database.
+        needs the key, and its total comes straight from the database. "any" leaves out the trash and some statuses of
+        plugins: ADR 0004, "Known limits".
         https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-order-factory.php
         """
         query = {"include": number, "status": "any", "per_page": 1, "_fields": "id"}
@@ -439,6 +456,9 @@ class _Pages:
       * by id: nothing moves. A new object comes at the end.
       * by the time of the last change: an object that changes moves to the end, so it is still in front of us.
 
+    This holds only if the shop obeys the order, so each page is checked for it. The first row of a page is one that we
+    had, so the check also covers the step from one page to the next.
+
     If the first row is unknown, too many rows went away. Then the place moves back, and the page is asked for again.
     """
 
@@ -451,14 +471,16 @@ class _Pages:
         self._count = 0
         self._went_back = False
         self._troubles = 0
+        self._last_trouble = ""
 
     def check(self) -> None:
         """Pages that can be used come between the troubles, so the caller alone would not see that there is no end."""
         if self._troubles > MAX_TROUBLES:
-            raise UnstableList("the list changed too often during the read")
+            raise UnstableList(f"too many pages could not be used; the last cause: {self._last_trouble}")
 
     def _trouble(self, text: str) -> TemporaryError:
         self._troubles += 1
+        self._last_trouble = text
         return TemporaryError(text)
 
     def take(self, rows: list[dict], total: int) -> list[dict]:
@@ -468,12 +490,15 @@ class _Pages:
         """
         if len(rows) > max(0, min(PER_PAGE, total - self.offset)):
             raise self._trouble("a page has more rows than the shop counted")
-        if self.by_id and any(one["id"] >= other["id"] for one, other in zip(rows, rows[1:], strict=False)):
+        if not self._in_order(rows):
             raise self._trouble("a page is not in the order that was asked for")
         if self.offset > 0 and not (rows and self._known(rows[0])):
+            text = "rows went away during the read; the next try starts further back"
+            if _hidden(rows, total, self.offset):
+                text = "the shop does not show several rows in a run, or rows went away during the read"
             self._went_back = True
             self.offset = max(0, self.offset - PER_PAGE + OVERLAP)
-            raise self._trouble("rows went away during the read; the next try starts further back")
+            raise self._trouble(text)
         new = [row for row in rows if not self._had(row)]
         # The overlap alone brings nothing new. A longer page must, or the shop does not obey the offset.
         if self.offset > 0 and not new and len(rows) > OVERLAP and not self._went_back:
@@ -491,6 +516,15 @@ class _Pages:
             self.offset += max(1, len(rows) - OVERLAP)
         return new
 
+    def _in_order(self, rows: list[dict]) -> bool:
+        """Products, and orders in the older storage, are sorted by the local time of the shop, all others by GMT.
+
+        In the hour when the clock goes back only one of the two rises.
+        """
+        if self.by_id:
+            return all(one["id"] < other["id"] for one, other in zip(rows, rows[1:], strict=False))
+        return any(_rises([row[name] for row in rows]) for name in ("date_modified_gmt", "date_modified"))
+
     def _had(self, row: dict) -> bool:
         return row["id"] in self._seen and self._seen[row["id"]] == row["date_modified_gmt"]
 
@@ -501,6 +535,19 @@ class _Pages:
 
 def _hidden(rows: list[dict], total: int, offset: int) -> bool:
     return len(rows) < min(PER_PAGE, total - offset)
+
+
+def _rises(times: list[object]) -> bool:
+    latest = None
+    for text in times:
+        try:
+            moment = datetime.fromisoformat(text).replace(tzinfo=None)
+        except (TypeError, ValueError):
+            continue  # null, for a draft without a time
+        if latest and moment < latest - SLACK:
+            return False
+        latest = max(latest or moment, moment)
+    return True
 
 
 def _is_id(value: object) -> bool:
@@ -607,6 +654,6 @@ def _pause(answer: Answer) -> float | None:
 def _date(text: str) -> datetime | None:
     try:
         moment = parsedate_to_datetime(text)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):  # the last one for a year with twenty digits
         return None
     return moment if moment.tzinfo else moment.replace(tzinfo=UTC)

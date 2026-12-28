@@ -22,7 +22,7 @@ import tempfile
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, tzinfo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit
@@ -68,6 +68,8 @@ class Shop:
     products: list[dict] = field(default_factory=list)  # and variations
     unloadable: set[int] = field(default_factory=set)
     unlisted: set[int] = field(default_factory=set)  # found by id, but counted and not shown in a list
+    # Set: products and orders are in the posts table, which is sorted by the local time.
+    zone: tzinfo | None = None
     ignores: set[str] = field(default_factory=set)  # parameters that this shop does not obey
 
 
@@ -241,7 +243,11 @@ class FakeWooCommerce:
                     rows = [
                         row for row in rows if (row[column] > moment if limit == "after" else row[column] < moment)
                     ]
-        columns = {"id": "id", "modified": "date_modified_gmt", "date": "date_created_gmt"}
+        for row in rows:
+            moment = datetime.fromisoformat(row["date_modified_gmt"]).replace(tzinfo=UTC)
+            row["date_modified"] = moment.astimezone(shop.zone or UTC).strftime("%Y-%m-%dT%H:%M:%S")
+        modified = "date_modified" if shop.zone else "date_modified_gmt"
+        columns = {"id": "id", "modified": modified, "date": "date_created_gmt"}
         column = columns[query.get("orderby", "date")]
         rows.sort(key=lambda row: (row[column], row["id"]), reverse=query.get("order", "desc") == "desc")
         size = int(query.get("per_page", 10))
@@ -256,6 +262,9 @@ class FakeWooCommerce:
     def _shown(cls, item: dict, query: dict[str, str]) -> dict:
         wanted = query["_fields"].split(",") if "_fields" in query else list(item)
         shown = json.loads(json.dumps({name: item[name] for name in wanted if name in item}))
+        for name in ("date_created_gmt", "date_modified_gmt"):
+            if str(shown.get(name)).startswith("0000"):
+                shown[name] = None  # a draft that was never published
         cls._round(shown, int(query.get("dp", 2)))
         return shown | {"_links": {"customer": [{"href": "https://shop.example.com/wp-json/wc/v3/customers/77"}]}}
 

@@ -225,6 +225,31 @@ class WooCommerceEndToEndTest(ClientTest):
         rows = self.as_tenant(self.acme, stored)
         self.assertEqual([(row[1], row[5]) for row in rows], [(False, False), (False, False)])
 
+    def test_variation_that_exists_but_is_not_listed_stays_live(self) -> None:
+        live = "select source_id, gone_at is null from variant order by 1"
+        self.event("product.updated", 502)
+        self.real.step()
+
+        def forget(content: list[dict], headers: dict) -> list[dict]:
+            headers["X_WP_Total"] = "1"
+            return [row for row in content if row["id"] != 601]
+
+        self.woo.faults = [None, None, forget]
+        self.event("product.updated", 601)
+        self.real.step()
+        self.assertEqual(self.last()[:3], ("pending", None, "temporary"))
+        self.assertEqual(self.as_tenant(self.acme, live), [("601", True), ("602", True)])
+        # Now it is really deleted, and the next try gets the proof.
+        self.store.products = [row for row in self.store.products if row["id"] != 601]
+        self.as_tenant(
+            self.acme,
+            "update raw_event set topic = 'product.deleted', next_attempt_at = now() - interval '1 minute' "
+            "where status = 'pending'",
+        )
+        self.real.step()
+        self.assertEqual(self.last()[0], "done")
+        self.assertEqual(self.as_tenant(self.acme, live), [("601", False), ("602", True)])
+
     def test_deleted_order_needs_a_proof(self) -> None:
         live = "select gone_at is null from shop_order"
         self.event("order.updated", 1001)

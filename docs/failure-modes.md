@@ -127,7 +127,10 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 | F75 | Orders are deleted while a WooCommerce list is read | All others move up, and one is skipped | Oldest first; each page must start with a row that is known, or the read goes back | [#16] | [tested](../tests/test_woocommerce_client.py) (`ListingTest`) |
 | F76 | A WooCommerce shop does not show an object that it counts | It looks gone | The page is marked `hidden`, and the list is not whole | [#16] | [tested](../tests/test_woocommerce_client.py) (`ListingTest`, `VariationTest`) |
 | F77 | Several processes read one small shop at once | The server of the shop gets too slow for its customers | One pace per shop in Postgres; a pause that the shop asks for holds for all | [#16] | [tested](../tests/test_request_pace.py), [tested](../tests/test_woocommerce_client.py) (`PaceTest`, with real processes) |
-| F78 | A WooCommerce shop does not obey `offset` or `order` | The list never ends, or is not whole | Such pages are counted as trouble, and after more than 10 the list is an error | [#16] | [tested](../tests/test_woocommerce_client.py) (`ListingTest`) |
+| F78 | A WooCommerce shop does not obey `offset` or `order` | The list never ends, or is not whole | Each page must rise in the order that was asked for. Bad pages are counted, and after more than 10 the list is an error | [#16] | [tested](../tests/test_woocommerce_client.py) (`ListingTest`) |
+| F79 | A list of variations looks whole but lacks the live variation of the event | The worker marks it as gone | A temporary error; after a real delete the next try gets the proof | [#16] | [tested](../tests/test_woocommerce_client.py) (`VariationTest`), [tested](../tests/test_readers.py) (`WooCommerceEndToEndTest`) |
+| F80 | A draft product has no creation time in GMT | A list by creation time leaves it out, and it looks gone | Products can only be listed as a whole by id | [#16] | [tested](../tests/test_woocommerce_client.py) (`ListingTest`) |
+| F81 | An answer holds a number or a date that Python cannot hold | An unexpected error in place of a clear one | It counts as an answer that cannot be used, or as no `Retry-After` | [#6], [#16] | [tested](../tests/test_shopify_client.py) (`ErrorTest`), [tested](../tests/test_woocommerce_client.py) (`ErrorTest`) |
 
 ### Issue #7, "Done when"
 
@@ -163,7 +166,7 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
 | "Does not exist" comes only from an answer that proves it | `test_answers_that_prove_nothing`, `test_second_question_must_be_answered_well_too`, `test_object_that_the_shop_cannot_load_exists`, `test_product_that_does_not_exist_without_a_valid_key`, [`test_readers.py`](../tests/test_readers.py): `test_deleted_order_needs_a_proof`; `test_delete_event_marks_an_order_only_with_a_proof` |
 | A wrong or revoked key stops the shop and is not retried for ever | `test_wrong_keys_stop_the_shop`, `test_event_waits_for_the_new_key`, `test_refusals_have_an_end_even_if_every_key_is_new` |
 | A variation id leads to its parent, with all variations over all pages | `test_variation_leads_to_its_parent_with_all_variations`, `test_failure_on_any_page_is_never_half_a_list` |
-| A list that changes loses no object without a report, and cannot go on for ever | `test_objects_that_go_away_hide_no_other_one`, `test_known_row_that_has_moved_is_no_anchor`, `test_objects_that_the_shop_cannot_show_are_reported`, `test_no_page_is_lost_after_any_error`, `test_list_that_always_loses_its_beginning`, `test_list_that_grows_for_ever`, `test_shop_that_does_not_obey_the_offset` |
+| A list that changes loses no object without a report, and cannot go on for ever | `test_objects_that_go_away_hide_no_other_one`, `test_known_row_that_has_moved_is_no_anchor`, `test_objects_that_the_shop_cannot_show_are_reported`, `test_no_page_is_lost_after_any_error`, `test_list_that_always_loses_its_beginning`, `test_list_that_grows_for_ever`, `test_shop_that_does_not_obey_the_offset`, `test_shop_that_does_not_obey_the_order_of_updates_loses_nothing_quietly`, `test_draft_without_a_creation_time_is_not_left_out` |
 | 429, 502, 503 and timeouts are temporary, and `Retry-After` is respected | `test_kinds_of_errors`, `test_read_ends_in_time`, `test_pause_that_the_shop_asks_for`, `test_throttle_gives_the_try_back`, `test_pause_reaches_the_other_processes` (real processes) |
 | Money and quantities never pass through a float | `test_numbers_are_never_floats`, `test_order`, `test_amounts_keep_the_decimals_that_were_asked_for` |
 | No key in an address, a log line or an error; no personal field reaches the caller | `check_secrets` and `fails` run in every test, `test_key_goes_into_the_header_and_nowhere_else`, `test_nothing_personal_comes_out`, `test_no_personal_field_and_nothing_unknown` |
@@ -195,8 +198,10 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
   So every process must have the new list first.
 - **A key list in the wrong order.** The rotation cannot see it. It prints the ids; a person must compare them.
 - **A WooCommerce key is not tried** when the shop is connected. The first read shows if it works.
-- **A WooCommerce object in the trash, or a variation, that the shop cannot load** looks as if it did not exist
-  ([ADR 0004](adr/0004-woocommerce-client.md#known-limits)).
+- **A WooCommerce object that the shop cannot load** looks as if it did not exist if it is in the trash, is a variation,
+  or has a status that the list leaves out ([ADR 0004](adr/0004-woocommerce-client.md#known-limits)).
+- **A WooCommerce product with very many variations on a slow shop** cannot be read within the time of one read. Its
+  events end in the dead-letter list. The numbers are in [ADR 0004](adr/0004-woocommerce-client.md#known-limits).
 - **A clock of the database that jumps forward by more than about a second** makes the cost budget too high for a moment.
   Shopify then throttles, and the next answer corrects the count.
 - **A shop that Shopify closed** (unpaid, locked) looks like an outage. Its events use up their tries and go to the

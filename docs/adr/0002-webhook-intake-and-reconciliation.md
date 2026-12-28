@@ -312,7 +312,9 @@ The numbers are starting values, not measured results. They are settings.
   It is saved only when the run is complete. An empty first page keeps the old cursor. WooCommerce lists come oldest
   first, so there it is the newest source time of the whole run.
 - **The first load has no cursor.** It reads slices of time, newest first, and saves its progress after each complete
-  slice. After a crash it goes on from there. The newest slice sets the cursor.
+  slice. After a crash it goes on from there. The newest slice sets the cursor. WooCommerce products are the exception:
+  they are read as one whole list, because a filter by creation time leaves out drafts
+  ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
 - **Newest first.** If an item changes while pages are read, the others move back. A row is then read twice, not
   skipped. A delete can still cause a skip; the full comparison catches it. For WooCommerce the order is **oldest
   first**, with an overlap that shows a skip ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).

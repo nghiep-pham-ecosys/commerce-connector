@@ -267,7 +267,7 @@ class ErrorTest(ClientTest):
         self.assertEqual(self.fake.grants(), [])
 
     def test_body_that_is_no_json_object(self) -> None:
-        for body in (b"", b"[]", b"null", b"{", b"\xff", b"[" * 100_000):
+        for body in (b"", b"[]", b"null", b"{", b"\xff", b"[" * 100_000, b'{"data": 1e99999999999999999999}'):
             answer = Answer(200, {}, body)
             self.assertIs(shopify_client._examine(answer).kind, shopify_client._Kind.PLATFORM)
 

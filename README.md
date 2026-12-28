@@ -192,6 +192,8 @@ just dead-events replay --tenant <tenant-id> --error-class temporary
   `CONNECTOR_SHOPIFY_CLIENT_SECRET`. Without the keys, or with only one of the two Shopify settings, it does not start
   and claims nothing. With none of the Shopify settings it says so once and serves WooCommerce shops only. The events of
   Shopify shops then wait and lose no try.
+- All workers of one database need the same settings. A worker without the Shopify settings also claims Shopify events and
+  puts each of them off by 30 to 60 minutes, even if another worker could read them at once.
 - One process works on one event at a time. Several processes can run side by side.
 - SIGTERM or Ctrl-C stops it after the current event. A second signal stops it at once; the event comes back when its
   lease of 2 minutes ends.

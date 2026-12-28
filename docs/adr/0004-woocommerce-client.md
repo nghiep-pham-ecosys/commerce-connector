@@ -22,14 +22,14 @@ An id counts as not existing only if
 
 1. the read by id gives **404 with the code of this resource** (`woocommerce_rest_shop_order_invalid_id` or
    `woocommerce_rest_product_invalid_id`), and
-2. the list, asked for this one id with every status, answers **200 with no row and `X-WP-Total: 0`**.
+2. the list, asked for this one id with `status=any`, answers **200 with no row and `X-WP-Total: 0`**.
 
 The first answer alone is not enough. WooCommerce gives it also for an order or product that exists but
 [cannot be loaded](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-order-factory.php),
 and for a product even if the key was deleted: an
 [unknown key](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-rest-authentication.php)
 is no error of its own, the request goes on without a user. The list needs a valid key, and its total comes from the
-database.
+database. `any` is not every status, so a small hole stays ("Known limits").
 
 An order or product in the trash is not missing. It is found by its id, with the status `trash`.
 
@@ -50,6 +50,8 @@ code:
   so the [currency of the shop](https://woocommerce.github.io/woocommerce-rest-api-docs/#retrieve-current-currency) is
   read each time. The user of the key needs the right `manage_woocommerce` for that.
   If the shop does not show all variations, the one that was asked for is added to the list, unless it is in the trash.
+  If the list looks whole but does not have it, the read is a temporary error: the worker would mark the variation as
+  gone. If it was really deleted, the next try gets the proof.
 - **Stock.** One request, for the product or the variation itself. If `manage_stock` is `"parent"`, the quantity is the
   one of the parent.
 - **Order.** One request. Amounts are asked for with `dp=6`, the precision that WooCommerce calculates with.
@@ -64,7 +66,11 @@ the end, in front of the reader. Only rows that go away can hide another one, be
 - Each page starts ten rows before the end of the last one (`offset`, 100 rows for each page).
 - The first row of a page must be one that was read before, and in a list by update it must be unchanged. Then nothing
   between the two pages was skipped.
-- If it is not, the page is not used. The place goes back by 90 rows, and `next()` raises a temporary error. The next
+- Each page must rise in the order that was asked for. For a list by update either the GMT times or the local times must
+  rise, with 5 s of tolerance: WooCommerce sorts products, and orders in the older storage, by the
+  [local time](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/data-stores/class-wc-product-data-store-cpt.php).
+  The first row of a page is known, so this also covers the step between two pages.
+- If the first row is not known, the page is not used. The place goes back by 90 rows, and `next()` raises a temporary error. The next
   call goes on from there.
 - `X-WP-Total` counts objects that the shop cannot show, but the page leaves them out. Such a page is marked `hidden`:
   the list is not whole, and a missing id proves nothing. In a product, the list of variations is then incomplete.
@@ -73,8 +79,17 @@ the end, in front of the reader. Only rows that go away can hide another one, be
 A list ends in every case: after more than 10 pages of a changing or wrong list it is a permanent error, and a list that
 hands out 25,000 objects is an error too, never a whole list.
 
-**For the comparison ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)):** the newest source time
-is on the last page. The cursor is the newest time of the whole run.
+**For the comparison ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)):**
+
+- The newest source time is on the last page. The cursor is the newest time of the whole run.
+- **A missing id proves nothing, also in a whole list.** Every id that is missing must be confirmed with a read by id.
+  An order with a status that `any` leaves out is not in the list, but the read finds it.
+- **Products have no list by creation time.** WordPress stores no creation time in GMT for a draft or pending product
+  that was never published ([`date_floating`](https://github.com/WordPress/WordPress/blob/7.0/wp-includes/post.php)), and
+  a filter by time leaves it out without a word. So the first load of products is one whole list by id, not slices of
+  time. It ends with an error at 25,000 products; there is no way to split it yet.
+- A draft that another program stored without a date and that was never saved again has no time of its last change
+  either. The change read does not see it; the full list does.
 
 ### 4. One pace for each shop
 
@@ -113,13 +128,26 @@ up in logs. If a server drops the `Authorization` header, the shop stops with `a
 
 ## Known limits
 
+- **Orders with a status that `any` leaves out.** In the order tables that is every status with
+  `exclude_from_search` (for example `checkout-draft`) and every status that no active plugin registers
+  ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/src/Internal/DataStores/Orders/OrdersTableQuery.php)).
+  Such an order is found by its id. But if the shop also cannot load it, both answers say that it does not exist, and
+  after a delete event it is marked as gone. The API has no list that is free of this filter.
+- **Products with very many variations on a slow shop can never be read.** The worker gives a read 30 s, and a request
+  starts only in the first 23 s. If a request takes 1.5 s, that is about 15 requests: two or three for the product, its
+  parent and the currency, and 12 pages of variations, so about 1,100 variations. At 0.5 s it is about 45 requests and
+  3,900 variations. Each try starts at the first page. The event ends in the dead-letter list as `temporary`, and the log
+  says "no time is left for a request". Half a list is never returned as a whole one.
+- **A long run of rows that the shop cannot show** (about ten or more in a row at a bad place) ends the list with an
+  error. The text names this cause. A shorter span of time around it helps, or a repair in the shop.
+- **A shop whose time zone was changed, or an import with wrong local times,** can have times that rise neither in GMT
+  nor in local time. A list by update over such rows ends with an error. The list by creation still works.
+- A shop that ignores the order is not noticed if all rows of a page were changed within 5 s.
 - An order or product **in the trash** that cannot be loaded looks as if it did not exist: the list does not count the
   trash. The same holds for a **variation** that cannot be loaded, because the list of products does not count variations.
 - After a variation was deleted, a read of its id is empty. The worker finds the parent through the stored variant.
 - An object that was hidden from the list (in the trash) and comes back behind the reader is not in this list. The
   event or the next run brings it.
-- On shops that keep orders in the posts table, `modified` is sorted by the local time of the shop. In the hour when the
-  clock goes back, the order of a list by update is not the order of GMT. Products always work this way.
 - `id` as the second key for equal times was read in release 11.4.1 only. Older releases may order them in another way.
 - An answer above 1 MiB is an error. No order or page of that size was tested.
 - The price of one unit is a number that PHP calculated. It is no float here, but it was one there. The mapper should

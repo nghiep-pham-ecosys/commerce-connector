@@ -10,6 +10,7 @@ from decimal import Decimal
 from pathlib import Path
 from unittest import TestCase, mock
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from commerce_connector import db, woocommerce_client
 from commerce_connector.platform_http import Answer
@@ -224,6 +225,12 @@ class ReadTest(ClientTest):
 
 
 class VariationTest(ClientTest):
+    @staticmethod
+    def forget(content: list[dict], headers: dict, number: int) -> list[dict]:
+        """A list, from a cache for example, that does not know about one of its rows."""
+        headers["X_WP_Total"] = "100"
+        return [row for row in content if row["id"] != number]
+
     def setUp(self) -> None:
         super().setUp()
         self.store.products = [product(kind="variable")] + [variation(number) for number in range(1000, 1250)]
@@ -284,6 +291,9 @@ class VariationTest(ClientTest):
         self.assertEqual(found.children[-1]["id"], 1100)
         self.assertEqual(len(self.read(PRODUCT, 1000).children), 248)
         self.assertEqual(len(self.read(PRODUCT, 501).children), 248)
+        # Not even counted: then the list looks whole, and the worker would mark the variation as gone.
+        self.woo.faults = [None, None, lambda content, headers: self.forget(content, headers, 1100)]
+        self.fails(TemporaryError, lambda: self.read(PRODUCT, 1100), "exists, but it is not in the list")
         # One in the trash must not come back to life.
         self.store.products[101]["status"] = "trash"
         self.assertEqual(len(self.read(PRODUCT, 1100).children), 248)
@@ -519,6 +529,8 @@ class ErrorTest(ClientTest):
             ((429, b"", {}), 10),
             ((429, b"", {"Retry_After": "soon"}), 10),
             ((429, b"", {"Retry_After": "-5"}), 10),
+            ((429, b"", {"Retry_After": "Mon, 01 Jan 99999999999999999999 00:00:00 GMT"}), 10),
+            ((429, b"", {"Retry_After": "60", "Date": "Mon, 01 Jan 99999999999999999999 00:00:00 GMT"}), 60),
         ]
         for fault, seconds in cases:
             with self.subTest(seconds=seconds, fault=fault[2]):
@@ -619,9 +631,11 @@ class ErrorTest(ClientTest):
         shown = str([(record.fields, record.children) for record in found])
         for text in (PERSON, "_links", "customer", "meta_data", "reason", "billing"):
             self.assertNotIn(text, shown)
+        self.assertNotIn("'date_modified'", shown)  # the time without its zone is only for the client
         # And the shop is not even asked for them.
         names = {name for asked in self.woo.asked for name in asked.query["_fields"].split(",")}
-        self.assertEqual(names - set(woocommerce_client.ORDER) - set(woocommerce_client.PRODUCT), {"code"})
+        known = set(woocommerce_client.ORDER) | set(woocommerce_client.PRODUCT)
+        self.assertEqual(names - known, {"code", "date_modified"})
 
     def test_answer_comes_from_no_cache(self) -> None:
         self.read(), self.read(PRODUCT, 501)
@@ -843,11 +857,11 @@ class ListingTest(ClientTest):
             "more rows than allowed": lambda content, _: content + [order(number) for number in range(900, 1001)],
             "setup": error(400, "rest_invalid_param"),
         }
-        only_by_id = {"other order": lambda content, _: content[::-1]}
+        faults["other order"] = lambda content, _: content[::-1]
         for query in (ORDERS_BY_CREATION, ORDERS_BY_UPDATE):
             whole, problems, _ = self.collect(self.listing(query))
             self.assertEqual((len(whole), problems), (250, []))
-            for name, fault in (faults | (only_by_id if query.by_id else {})).items():
+            for name, fault in faults.items():
                 for bad_page in (1, 2, 3):
                     with self.subTest(query=query.name, fault=name, bad_page=bad_page):
                         self.woo.faults = [None] * (bad_page - 1) + [fault]
@@ -930,6 +944,60 @@ class ListingTest(ClientTest):
                 self.assertEqual(set(states), set(range(1, 251)))
                 self.assertEqual({number for number, state in states.items() if state == "completed"}, set(twice))
 
+    def test_shop_that_does_not_obey_the_order_of_updates_loses_nothing_quietly(self) -> None:
+        """Newest first: the change moves a row of page 2 behind the reader."""
+
+        def change() -> None:
+            self.store.orders[49].update(status="completed", date_modified_gmt=when(5000))
+
+        self.store.orders = [order(number, seconds=number) for number in range(1, 251)]
+        self.store.ignores = {"order"}
+        self.woo.then = [change]
+        with self.assertRaisesRegex(UnstableList, "not in the order"):
+            self.collect(self.listing(ORDERS_BY_UPDATE))
+        # Also if only a later page is in another order.
+        self.store.ignores = set()
+        self.woo.faults = [None, lambda content, _: content[:10] + content[:9:-1]]
+        self.assertEqual(len(self.collect(self.listing(ORDERS_BY_UPDATE))[1]), 1)
+
+    def test_hour_when_the_clock_goes_back(self) -> None:
+        """The posts table is sorted by local time. There the GMT times of this hour are mixed."""
+        self.store.zone = ZoneInfo("Europe/Berlin")
+        start = datetime(2026, 10, 25, 0, 0, tzinfo=UTC)  # 02:00 for the first time, one hour later for the second
+        self.store.orders = [
+            order(number) | {"date_modified_gmt": f"{start + timedelta(minutes=number):%Y-%m-%dT%H:%M:%S}"}
+            for number in range(1, 151)
+        ]
+        found, problems, hidden = self.collect(self.listing(ORDERS_BY_UPDATE))
+        self.assertEqual((sorted(found), problems, hidden), (list(range(1, 151)), [], False))
+        self.assertNotEqual(found, sorted(found))
+
+    def test_times_that_differ_by_seconds_are_no_wrong_order(self) -> None:
+        def shift(content: list[dict], _headers: dict) -> None:
+            for name, position in (("date_modified_gmt", 5), ("date_modified", 6)):
+                content[position][name] = content[position - 3][name]
+
+        self.store.orders = [order(number, seconds=number) for number in range(1, 251)]
+        self.woo.faults = [shift]
+        found, problems, _ = self.collect(self.listing(ORDERS_BY_UPDATE))
+        self.assertEqual((set(found), problems), (set(range(1, 251)), []))
+
+    def test_draft_without_a_creation_time_is_not_left_out(self) -> None:
+        zero = "0000-00-00T00:00:00"
+        self.store.products = [product(1), product(2, status="draft") | {"date_created_gmt": zero}, product(3)]
+        (page,) = self.listing(PRODUCTS_BY_CREATION)
+        self.assertEqual((self.ids(page.records), page.records[1].fields["date_created_gmt"]), ([1, 2, 3], None))
+        (page,) = self.listing(PRODUCTS_BY_UPDATE, start=datetime(2026, 1, 1, tzinfo=UTC))
+        self.assertEqual(self.ids(page.records), [1, 2, 3])
+        for span in ({"start": datetime(2026, 1, 1, tzinfo=UTC)}, {"end": datetime(2027, 1, 1, tzinfo=UTC)}):
+            with self.subTest(span=span), self.assertRaisesRegex(ValueError, "would leave out drafts"):
+                self.listing(PRODUCTS_BY_CREATION, **span)
+
+    def test_long_run_of_hidden_objects_is_named(self) -> None:
+        self.store.unloadable = set(range(5, 110))
+        with self.assertRaisesRegex(UnstableList, "does not show several rows in a run"):
+            self.collect(self.listing())
+
     def test_many_objects_change_during_the_read(self) -> None:
         """Half of the first page moves to the end, so the second page starts too far back in the old order."""
 
@@ -994,7 +1062,9 @@ class ListingTest(ClientTest):
 
     def test_shop_that_does_not_obey_the_order(self) -> None:
         self.store.ignores = {"orderby", "order"}
-        self.fails(TemporaryError, lambda: next(self.listing()), "not in the order")
+        self.store.orders = [order(number, seconds=number) for number in range(1, 251)]
+        for query in (ORDERS_BY_CREATION, ORDERS_BY_UPDATE):
+            self.fails(TemporaryError, lambda query=query: next(self.listing(query)), "not in the order")
 
     def test_list_that_always_loses_its_beginning(self) -> None:
         """Every second answer can be used, so only a count of the troubles ends it."""
@@ -1054,7 +1124,7 @@ class FieldTest(TestCase):
         """
         id number status currency total date_created_gmt date_modified_gmt refunds line_items
         name product_id variation_id sku quantity price subtotal
-        type parent_id manage_stock stock_quantity stock_status
+        type parent_id manage_stock stock_quantity stock_status date_modified
         """.split()
     )
 
