@@ -444,7 +444,7 @@ def main(reader: Reader | None = None) -> None:
     if reader is None:
         # Claiming without a reader would only use up the tries of real events.
         sys.exit(
-            "The worker cannot start: there is no client for a platform yet (issue #6). "
+            "The worker cannot start: there is no mapper for a platform yet (issue #7). "
             "No event was claimed, and stored events wait."
         )
     try:

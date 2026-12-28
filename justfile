@@ -23,7 +23,7 @@ db-migrate:
 intake:
     uv run --locked python -m commerce_connector.intake
 
-# Start the event worker. Until issue #6 brings a platform client it stops at once and says so.
+# Start the event worker. Until issue #7 brings a mapper it stops at once and says so.
 worker:
     uv run --locked python -m commerce_connector.worker
 

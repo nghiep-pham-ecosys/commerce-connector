@@ -196,6 +196,7 @@ class RoleTest(MigratedDatabaseTest):
     def test_rights_of_the_application(self) -> None:
         expected = {table: {"SELECT", "INSERT", "UPDATE"} for table in TENANT_TABLES}
         expected["order_line"].add("DELETE")
+        expected["rate_reservation"].add("DELETE")
         # USAGE without UPDATE: the application takes numbers but cannot set the sequence back.
         expected["read_number_seq"] = {"USAGE"}
         self.assertEqual(self.rights(db.APP_ROLE), expected)

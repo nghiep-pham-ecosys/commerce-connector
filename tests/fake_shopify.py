@@ -1,12 +1,18 @@
-"""A token endpoint like the one of Shopify, on this machine, over real TLS with a certificate made at run time.
+"""The token endpoint and the GraphQL endpoint of a Shopify, on this machine, over real TLS with a certificate made
+at run time.
 
 It keeps the documented rules of rotation: an old refresh token gives the same new pair again until the new
 refresh token is used or a new token is acquired. All tokens start with a marker, so that a test can search
 for them in logs.
 https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#token-refresh
+
+The GraphQL endpoint has one bucket of points per shop, on its own clock. It reserves the requested cost, runs the
+query, and gives the unused part back.
+https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
 """
 
 import json
+import re
 import secrets
 import socket
 import ssl
@@ -14,6 +20,7 @@ import tempfile
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -27,6 +34,7 @@ from cryptography.x509.oid import NameOID
 from commerce_connector.platform_http import PlatformHttp
 from commerce_connector.secret_box import Secret
 from commerce_connector.shopify_oauth import ShopifyApp
+from graphql_text import highest_cost, parse, select
 from leaks import MARK
 
 SCOPES = "read_orders,read_products,read_inventory"
@@ -83,6 +91,67 @@ class _Store:
         self.pairs: list[dict] = []  # the newest one last
         self.used: dict[str, dict] = {}  # refresh token -> the pair that it gave
         self.installed = True
+        self.bucket = Bucket()
+        self.currency = "USD"
+        # The objects by the name of the list that shows them, newest first. Children are plain lists.
+        self.objects: dict[str, list[dict]] = {"orders": [], "products": [], "inventoryItems": []}
+        self.refused: set[str] = set()  # access tokens that get a 401
+        self.denied: set[str] = set()  # root fields that the app may not read
+        self.paging = ""  # "same cursor", "same page" or "endless": lists that would never end
+
+
+class Bucket:
+    """The points of one shop. `lowest` and `throttled` say afterwards if the client kept to its budget."""
+
+    def __init__(self, maximum: float = 2000, restore: float = 100) -> None:
+        self.maximum, self.restore, self.level = maximum, restore, maximum
+        self.at = time.monotonic()
+        self.throttled = 0
+        self.used = 0.0
+        self.silent = False  # an answer says nothing about cost
+
+    def now(self) -> float:
+        now = time.monotonic()
+        self.level = min(self.maximum, self.level + self.restore * (now - self.at))
+        self.at = now
+        return self.level
+
+    def take(self, cost: float) -> bool:
+        if self.now() < cost:
+            self.throttled += 1
+            return False
+        self.level -= cost
+        self.used += cost
+        return True
+
+    def give_back(self, cost: float) -> None:
+        self.level = min(self.maximum, self.now() + cost)
+        self.used -= cost
+
+    def shown(self, requested: float, actual: float | None) -> dict:
+        if self.silent:
+            return {}
+        status = {
+            "maximumAvailable": float(self.maximum),
+            "currentlyAvailable": int(self.now()),
+            "restoreRate": float(self.restore),
+        }
+        return {"cost": {"requestedQueryCost": requested, "actualQueryCost": actual, "throttleStatus": status}}
+
+
+@dataclass
+class Asked:
+    """One GraphQL request, as it came in."""
+
+    shop: str
+    name: str
+    variables: dict
+    token: str
+    path: str
+
+
+CHILDREN = {"order": "lineItems", "product": "variants", "inventoryItem": "inventoryLevels"}
+LISTS = {"order": "orders", "product": "products", "inventoryItem": "inventoryItems"}
 
 
 class FakeShopify:
@@ -97,6 +166,12 @@ class FakeShopify:
         self.faults: list[int | tuple[int, bytes] | str | Callable] = []
         self.requests: list[tuple[str, dict]] = []  # name of the shop, form
         self.stores: dict[str, _Store] = {}
+        self.queries: list[Asked] = []
+        self.hold_query: Callable[[str], object] = lambda shop: None  # called while a query runs
+        # One entry per query, first in first out: None, a status, "lost" (it ran, but no answer), "cut" (it did not
+        # run), "throttle", or a function that changes the content and the headers of the answer.
+        self.query_faults: list[int | str | Callable[[dict, dict], None] | None] = []
+        self.costs: dict[str, tuple[float, float]] = {}  # name of a query -> requested and actual cost
         self.active: dict[str, int] = {}
         self.overlaps = 0  # two requests of one shop at the same time
         self.lock = threading.Lock()
@@ -160,6 +235,8 @@ class FakeShopify:
     def handle(self, handler: BaseHTTPRequestHandler) -> None:
         shop = handler.headers["Host"]
         body = handler.rfile.read(int(handler.headers.get("Content-Length", 0))).decode()
+        if handler.path.endswith("/graphql.json"):
+            return self.graphql(handler, shop, body)
         form = {name: values[0] for name, values in parse_qs(body).items()}
         with self.lock:
             self.requests.append((shop, form))
@@ -183,6 +260,95 @@ class FakeShopify:
         if fault != "lost":
             send(handler, status, content)
         return None
+
+    # --- GraphQL ---
+
+    def asked(self, shop: str = "acme.myshopify.com") -> list[str]:
+        return [query.name for query in self.queries if query.shop == shop]
+
+    def graphql(self, handler: BaseHTTPRequestHandler, shop: str, body: str) -> None:
+        store, request = self.store(shop), json.loads(body)
+        token = handler.headers["X-Shopify-Access-Token"]
+        with self.lock:
+            self.queries.append(Asked(shop, request["operationName"], request["variables"], token, handler.path))
+            fault = self.query_faults.pop(0) if self.query_faults else None
+        if fault == "cut":
+            return
+        if handler.headers["Content-Type"] != "application/json":
+            return send(handler, 400, b"")
+        if isinstance(fault, int):
+            return send(handler, fault, f"{MARK} echo {body}".encode())
+        if token in store.refused or not any(token == pair["access_token"] for pair in store.pairs):
+            return send(handler, 401, json.dumps({"errors": f"{MARK} Invalid access token"}).encode())
+        version = re.fullmatch(r"/admin/api/([^/]+)/graphql\.json", handler.path).group(1)
+        headers = {"X_Shopify_API_Version": version, "Content_Type": "application/json"}
+        content = self._run(store, shop, request, fault)
+        if callable(fault):
+            fault(content, headers)
+        if fault != "lost":
+            send(handler, 200, json.dumps(content).encode(), **headers)
+
+    def _run(self, store: _Store, shop: str, request: dict, fault: object) -> dict:
+        name, selection = parse(request["query"])
+        requested, actual = self.costs.get(name, (highest_cost(selection), None))
+        if requested > 1000:
+            error = {"code": "MAX_COST_EXCEEDED", "cost": requested, "maxCost": 1000}
+            return {"errors": [{"message": f"{MARK} too expensive", "extensions": error}]}
+        with self.lock:
+            if fault == "throttle" or not store.bucket.take(requested):
+                error = {"message": f"{MARK} Throttled", "extensions": {"code": "THROTTLED"}}
+                return {"errors": [error], "extensions": store.bucket.shown(requested, None)}
+        self.hold_query(shop)
+        errors, data = [], {}
+        for root, wanted in selection.fields.items():
+            if root in store.denied:
+                data[root] = None  # next to an error this looks like "it does not exist"
+                error = {"message": f"{MARK} denied", "path": [root], "extensions": {"code": "ACCESS_DENIED"}}
+                errors.append(error)
+            else:
+                data[root] = self._resolve(store, root, wanted, request["variables"])
+        if actual is None:
+            actual = min(requested, json.dumps(data).count("{"))
+        with self.lock:
+            store.bucket.give_back(requested - actual)
+            content = {"data": data, "extensions": store.bucket.shown(requested, actual)}
+        return content | ({"errors": errors} if errors else {})
+
+    def _resolve(self, store: _Store, root: str, wanted, variables: dict) -> object:
+        if root == "shop":
+            return select({"currencyCode": store.currency}, wanted)
+        after = variables.get("after")
+        if root in LISTS.values():
+            nodes = []
+            for item in store.objects[root]:
+                child = next((name for name in CHILDREN.values() if name in item), None)
+                nodes.append(item | ({child: self._page(store, item[child], 10, None)} if child else {}))
+            return select(self._page(store, nodes, wanted.first, after), wanted)
+        found = next((item for item in store.objects[LISTS[root]] if item["id"] == variables["id"]), None)
+        if found is None:
+            return None
+        child = CHILDREN[root]
+        return select(found | {child: self._page(store, found[child], wanted.fields[child].first, after)}, wanted)
+
+    @staticmethod
+    def _page(store: _Store, items: list[dict], first: int, after: str | None) -> dict:
+        start = int(after.partition("-")[0]) if after else 0
+        end = start + first
+        more = end < len(items)
+        cursor = f"{end}-{secrets.token_hex(4)}"
+        if store.paging == "same page":
+            more, start, end = True, 0, first
+        elif store.paging == "same cursor":
+            more, cursor = True, "0-always"
+            items = [items[0] | {"id": f"{items[0]['id']}{secrets.randbelow(10**9)}"}]
+            start, end = 0, 1
+        elif store.paging == "endless":
+            more = True
+            items = [items[0] | {"id": f"gid://shopify/Any/{number}"} for number in range(start, end)]
+            start, end = 0, first
+        return {"nodes": items[start:end], "pageInfo": {"hasNextPage": more, "endCursor": cursor if more else None}}
+
+    # --- tokens ---
 
     def answer(self, shop: str, path: str, form: dict) -> tuple[int, bytes]:
         store = self.store(shop)

@@ -117,15 +117,17 @@ class TenantIsolationTest(MigratedDatabaseTest):
                         list(values.values()),
                     )
 
-    def test_delete_without_filter_removes_own_lines_only(self) -> None:
-        rows = self.as_tenant(self.acme["tenant"], "delete from order_line returning id")
-        self.assertEqual(rows, [(self.acme["order_line"],)])
-        self.assertEqual(len(self.as_tenant(self.example["tenant"], "select id from order_line")), 1)
+    def test_delete_without_filter_removes_own_rows_only(self) -> None:
+        for table in ("order_line", "rate_reservation"):
+            with self.subTest(table=table):
+                rows = self.as_tenant(self.acme["tenant"], f"delete from {table} returning id")
+                self.assertEqual(rows, [(self.acme[table],)])
+                self.assertEqual(len(self.as_tenant(self.example["tenant"], f"select id from {table}")), 1)
 
     def test_other_tables_cannot_be_deleted_from_or_truncated(self) -> None:
         for table in TENANT_TABLES:
             statements = [f"truncate {table} cascade"]
-            if table != "order_line":
+            if table not in ("order_line", "rate_reservation"):
                 statements.append(f"delete from {table}")
             for statement in statements:
                 with self.subTest(statement=statement):

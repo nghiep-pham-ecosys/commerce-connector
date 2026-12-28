@@ -1,7 +1,7 @@
 """The read-by-id interface between the worker and a platform.
 
-The platform clients (issue #6) and the mappers (issue #7) will stand behind it. Until then only the
-tests have a reader.
+`shopify_client.ShopifyClient` gets the data of Shopify. The mappers that turn it into the classes below come
+with issue #7. Until then only the tests have a reader.
 """
 
 from dataclasses import dataclass

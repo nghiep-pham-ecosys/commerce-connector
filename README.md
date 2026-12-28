@@ -5,10 +5,11 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://github.com/nghiep-pham-ecosys) workspace.
 
 > **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
-> functions that find a shop and claim an event, the webhook intake, the worker that applies events, the token provider
-> and the command that connects a shop. All were tested with synthetic data only, not with a real shop. The worker has
-> no client for a platform yet, so it does not start
-> ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). Everything else below is planned.
+> functions that find a shop and claim an event, the webhook intake, the worker that applies events, the token provider,
+> the command that connects a shop, and the Shopify client with a cost budget per shop. All were tested with synthetic
+> data and a fake server only, not with a real shop. There is no mapper from the platform's data to the common model yet,
+> so the worker does not start ([#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7)). The client for
+> WooCommerce and everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -48,7 +49,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (intake, worker and tokens built, the rest planned)"]
+    subgraph connector["Connector (intake, worker, tokens and the Shopify client built, the rest planned)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -88,6 +89,7 @@ flowchart LR
 |---|---|
 | [ADR 0001](docs/adr/0001-stack-and-tenancy.md) | Which tools, how tenants are kept apart, how tokens are kept |
 | [ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md) | How events come in, and why the copy ends up correct |
+| [ADR 0003](docs/adr/0003-shopify-cost-budget.md) | How all processes share the cost budget of a Shopify shop |
 | [Data model](docs/data-model.md) | Which tables and fields, and what is left out |
 | [Failure modes](docs/failure-modes.md) | What can go wrong, the answer, and the test or the issue that brings it |
 
@@ -180,7 +182,7 @@ Keep it in a password manager. Without it the stored secrets cannot be read.
 ### Event worker
 
 ```sh
-just worker                                              # stops at once until issue #6 brings a client
+just worker                                              # stops at once until issue #7 brings a mapper
 just dead-events list --shop <shop-id>                   # what ran out of tries, and why
 just dead-events replay --shop <shop-id>                 # give these events all their tries again
 just dead-events replay --tenant <tenant-id> --error-class temporary
@@ -242,7 +244,7 @@ So revoke the old secret only after every shop got a new token. There is no comm
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (what a platform client must offer), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (what a platform client must offer), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `shopify_client.py` (reads by id and lists), `shopify_queries.py` (its queries), `budget.py` (the cost budget of a shop), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |
