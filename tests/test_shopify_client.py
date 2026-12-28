@@ -817,7 +817,7 @@ class QueryTest(TestCase):
         order orders product products inventoryItem inventoryItems shop
         nodes pageInfo hasNextPage endCursor
         id name title status sku tracked createdAt updatedAt cancelledAt displayFinancialStatus
-        displayFulfillmentStatus currencyCode totalPriceSet currentTotalPriceSet totalRefundedSet shopMoney amount
+        displayFulfillmentStatus currencyCode originalTotalPriceSet totalPriceSet currentTotalPriceSet totalRefundedSet shopMoney amount
         lineItems quantity currentQuantity variant originalUnitPriceSet discountedUnitPriceSet
         variants price inventoryLevels location quantities
         """.split()

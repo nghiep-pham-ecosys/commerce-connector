@@ -25,6 +25,7 @@ def order(number: int = 1001, lines: int = 2, minutes: float = 0) -> dict:
         "displayFinancialStatus": "PAID",
         "displayFulfillmentStatus": "UNFULFILLED",
         "currencyCode": "USD",
+        "originalTotalPriceSet": money("24.68"),
         "totalPriceSet": money("24.68"),
         "currentTotalPriceSet": money("24.68"),
         "totalRefundedSet": money("0.0"),

@@ -17,7 +17,7 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 | `just db-up`, `just db-down` | start and stop Postgres on `127.0.0.1:55440`; the volume stays |
 | `just db-migrate` | create the roles and the development database, apply the migrations |
 | `just intake` | start the webhook intake on `127.0.0.1:8080`; needs the variables in the README |
-| `just worker` | start the event worker; it stops at once until issue #7 brings a mapper |
+| `just worker` | start the event worker; needs the variables in the README. Only Shopify until #16 |
 | `just connect own-store\|authorize\|woocommerce` | connect a shop or authorise it again; asks for secrets, never takes them as arguments |
 | `just rotate-keys` | encrypt all stored secrets with the newest key, then count what still needs an old one |
 | `just dead-events list\|replay --shop <id>` | show or retry the events that ran out of tries |
@@ -42,6 +42,13 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 - Send a query only through `shopify_client.ShopifyClient`: it keeps the cost budget and checks every answer for errors.
 - Write queries in `shopify_queries.py`. A test refuses a field that is not on its list, and a cost above 1,000 points.
 - The API version is written in one place, `shopify_client.API_VERSION`.
+
+## Mapper rules
+
+- A mapper is a pure function. Read a platform field only through `mapping.Fields`: missing or wrong is an error that
+  names the field, never its value, and never a default.
+- Status values live only in `statuses.py`. A new platform needs a client, a mapper and one line in `readers.py`.
+- Which total and which quantity we use: `docs/data-model.md`, "Which total".
 
 ## Ship
 

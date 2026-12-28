@@ -31,10 +31,10 @@ class Query:
 MONEY = "{ shopMoney { amount currencyCode } }"
 PAGE = "pageInfo { hasNextPage endCursor }"
 
-# Which total equals the one of WooCommerce is open (issue #7), so all three are here.
+# All four totals, so that the choice in `shopify_mapper` can change (docs/data-model.md, "Which total").
 ORDER = f"""
     id name createdAt updatedAt cancelledAt displayFinancialStatus displayFulfillmentStatus currencyCode
-    totalPriceSet {MONEY} currentTotalPriceSet {MONEY} totalRefundedSet {MONEY}
+    originalTotalPriceSet {MONEY} totalPriceSet {MONEY} currentTotalPriceSet {MONEY} totalRefundedSet {MONEY}
 """
 PRODUCT = "id title status createdAt updatedAt"
 ITEM = "id tracked createdAt updatedAt"

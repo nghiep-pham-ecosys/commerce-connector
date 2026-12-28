@@ -7,11 +7,9 @@ What can go wrong and how the design answers. The reasons are in
 **Status.** "Tested" links to the test that proves the handling. "Planned" means that the handling is not complete and
 not proven. Each issue updates its own rows, and [#9] checks that none is left.
 
-The worker rows are tested with a fake reader. The rows of the tokens and of the Shopify client are tested with a fake
-Shopify over TLS on this machine. Nothing was tested with a real shop.
-
-The intake already covers its part of F26: personal data in a body reaches no table and no log
-([tests](../tests/test_intake.py)). The row stays "planned" until the mappers exist.
+The worker rows are tested with a fake reader. The rows of the tokens, of the Shopify client and of the whole way from a
+Shopify webhook to the model are tested with a fake Shopify over TLS on this machine. The WooCommerce mapper is tested
+with synthetic JSON in the form that the source of WooCommerce shows. Nothing was tested with a real shop.
 
 ## Tenants and secrets
 
@@ -107,10 +105,10 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 | F21 | Shopify throttles inside an HTTP 200 | An empty answer looks like a success | `errors` is checked first; retry after the time the budget needs | [#6] | [tested](../tests/test_shopify_client.py) (`ThrottleTest`) |
 | F22 | The platform retires the pinned version | Fields change silently | The version header of each answer is compared; a difference raises an alert | [#6] | [tested](../tests/test_shopify_client.py) (`VersionTest`) |
 | F23 | Access to orders is missing | Empty data looks like "all orders are gone" | An access error is a connection fault and never marks a row as gone | [#6] | [tested](../tests/test_shopify_client.py) (`ErrorTest`) for Shopify |
-| F24 | A status is new or unknown | A wrong guess enters the reports | Stored as `unknown` with the source value, and reported | [#7] | planned |
-| F25 | Money passes through a float | Totals differ by a cent | `Decimal` and `numeric` only | [#7] | planned |
-| F26 | A payload holds personal fields | Personal data is stored | Field lists at intake and in the mappers; everything else is dropped | [#7] | planned |
-| F42 | A WooCommerce product event carries a variation id | A variation is stored as a product | The parent product is read and applied | [#7] | planned |
+| F24 | A status is new or unknown | A wrong guess enters the reports | Stored as `unknown` with the source value, and a warning in the log | [#7] | [tested](../tests/test_mappers.py) (`StatusTest`), [tested](../tests/test_worker.py) (`MapperErrorsTest`) |
+| F25 | Money passes through a float | Totals differ by a cent | `Decimal` and `numeric` only; an amount that is not a text is refused | [#7] | [tested](../tests/test_mappers.py) (`MoneyTest`) |
+| F26 | A payload holds personal fields | Personal data is stored | Field lists at intake and in the mappers; everything else is dropped | [#7] | [tested](../tests/test_intake.py) (intake), [tested](../tests/test_mappers.py) (`PersonalFieldTest`), [tested](../tests/test_readers.py) (`EndToEndTest`, every table) |
+| F42 | A WooCommerce product event carries a variation id | A variation is stored as a product | The parent product is read and applied; a deleted variation is marked as gone and leads to its stored parent; a partial list without the variation is retried | [#7] | [tested](../tests/test_worker.py) (`VariationTest`), [tested](../tests/test_readers.py) (`InterfaceTest`); the client comes with [#16] |
 | F61 | Several processes read one shop at once | Together they ask for more than the platform allows | One count in Postgres; the cost is reserved before a request and corrected after it | [#6] | [tested](../tests/test_budget.py) (`SettleTest`, `LockTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, with real processes) |
 | F62 | A process dies during a request | Its points are held back for ever, or used twice | The reservation ends by itself and counts as used until the next answer | [#6] | [tested](../tests/test_budget.py) (`SettleTest`), [tested](../tests/test_shopify_client.py) (`TwoShopsTest`, SIGKILL) |
 | F63 | A list repeats a page or a cursor | The read never ends | Each page must bring something new; a list that reaches 25,000 objects is an error, never a whole list | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
@@ -118,6 +116,22 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
 | F65 | A query costs more than one query may | It is retried for ever | It fails at once as `permanent`, and the log names the query | [#6] | [tested](../tests/test_shopify_client.py) (`ErrorTest`, `QueryTest`) |
 | F66 | A token gets old during a long read, after it was replaced once | The shop is stopped although it works | The refusal of an expired token is never final | [#6] | [tested](../tests/test_shopify_client.py) (`TokenRefusalTest`) |
 | F67 | One page of a list cannot be used | The next try goes on behind it, and its rows look gone | The place in the list moves only after the whole page was read | [#6] | [tested](../tests/test_shopify_client.py) (`ListingTest`) |
+| F68 | A platform leaves out a field or changes its type | A default value looks like real data | An error that names the field, never its value; the event is dead and can be replayed | [#7] | [tested](../tests/test_mappers.py) (`OrderTest`, `ProductTest`, `StockTest`), [tested](../tests/test_readers.py) (`EndToEndTest`) |
+| F69 | The worker has no reader for the platform of a shop | Its events use up their tries | The event waits up to 1 h and loses no try; one warning per shop and process | [#7] | [tested](../tests/test_worker.py) (`MapperErrorsTest`), [tested](../tests/test_readers.py) (`EndToEndTest`) |
+| F70 | A WooCommerce product is deleted without the trash | Only its variations send an event, and the product stays live | After a delete event of a variation, an empty read of its product marks the product too | [#7] | [tested](../tests/test_worker.py) (`VariationTest`); the rest is in "Not covered" |
+| F71 | A WooCommerce product or variation is deleted while an event with another id reads the same product | The slow read brings the product back, or the delete is lost | The delete is retried while an earlier product read of the shop is open, or if the variation was stored after the claim | [#7] | [tested](../tests/test_worker.py) (`VariationTest`) |
+| F72 | One line of a WooCommerce order has an amount and no units, or a price was typed as `.5` | The whole order or product is lost | The line has no unit price; the typed price is read | [#7] | [tested](../tests/test_mappers.py) (`MoneyTest`), [tested](../tests/test_worker.py) (`MapperErrorsTest`) |
+
+### Issue #7, "Done when"
+
+| Done when | Test |
+|---|---|
+| The same synthetic order from both platforms gives the same common order apart from the source fields | [`test_mappers.py`](../tests/test_mappers.py): `test_both_platforms_give_the_same_common_order` |
+| Money never passes through a float | `test_mappers.py`: `test_no_float_anywhere`, `test_amount_that_was_a_float_is_refused`, `test_unit_price_is_before_discounts_and_not_the_float_of_woocommerce` |
+| An unknown status is kept and reported, not guessed | `test_mappers.py`: `test_unknown_status_is_kept_and_not_guessed`; [`test_worker.py`](../tests/test_worker.py): `test_unknown_status_is_stored_and_reported` |
+| A fixture with personal fields leaves none in the output | `test_mappers.py`: `test_fixture_with_personal_fields_leaves_none`; [`test_readers.py`](../tests/test_readers.py): `test_no_personal_field_reaches_any_table` |
+| An event with a WooCommerce variation id updates the parent product and stores no false product | `test_worker.py`: `test_event_of_an_unknown_variation_updates_the_parent`, `test_deleted_variation_leads_to_the_stored_parent`; `test_mappers.py`: `test_variation_is_never_a_product`; `test_readers.py`: `test_woocommerce_client_with_the_mapper` |
+| WooCommerce money keeps the decimals that the client asked for (`dp`) | `test_mappers.py`: `test_woocommerce_decimals_stay_as_they_were_sent` |
 
 ### Issue #6, "Done when"
 
@@ -165,6 +179,12 @@ All tests are in [`test_shopify_client.py`](../tests/test_shopify_client.py), if
   Shopify then throttles, and the next answer corrects the count.
 - **A shop that Shopify closed** (unpaid, locked) looks like an outage. Its events use up their tries and go to the
   dead-letter list. The log names the status.
+- **An edit that removes something from a Shopify order.** Shopify does not say if its total still counts the removed
+  units ([data model](data-model.md#which-total)). The parts are stored, and [#9] checks it on a real store.
+- **A stock change in WooCommerce.** No event leads to a read of the stock. Only the full comparison ([#8]) stores it.
+- **A WooCommerce product that is deleted without the trash and has no stored variation**, for example a simple product,
+  sends no event. The same holds if the product still existed when the event of its last variation was handled. The
+  product stays live until the full comparison ([#8]).
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.
 - **`Expect: 100-continue` with an empty body** gets no final answer from the web server. The connection is closed
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.
@@ -192,3 +212,4 @@ All tests are in [`test_shopify_client.py`](../tests/test_shopify_client.py), if
 [#7]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7
 [#8]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8
 [#9]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/9
+[#16]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16

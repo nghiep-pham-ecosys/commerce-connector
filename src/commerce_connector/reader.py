@@ -1,7 +1,7 @@
 """The read-by-id interface between the worker and a platform.
 
-`shopify_client.ShopifyClient` gets the data of Shopify. The mappers that turn it into the classes below come
-with issue #7. Until then only the tests have a reader.
+The classes below are the common model. `readers.py` builds the reader of the worker: a client gets the data of a
+platform, and a mapper (`shopify_mapper`, `woocommerce_mapper`) turns it into these classes.
 """
 
 from dataclasses import dataclass
@@ -45,11 +45,12 @@ class OrderLine:
     sku: str | None
     title: str
     quantity: Decimal
-    unit_price: Decimal
+    unit_price: Decimal | None  # before discounts; None: the line has no units to divide its amount by
     currency: str
+    quantity_current: Decimal | None = None  # units left after edits and returns; None: the platform does not say
 
     def __post_init__(self) -> None:
-        _check(amounts=(self.quantity, self.unit_price))
+        _check(amounts=(self.quantity, self.unit_price, self.quantity_current))
 
 
 @dataclass(frozen=True, repr=False)
@@ -64,9 +65,14 @@ class Order:
     source_updated_at: datetime
     lines: tuple[OrderLine, ...]
     complete: bool  # True only if `lines` is the whole list; a page or a part of it is False
+    # The parts behind `total` (docs/data-model.md, "Which total"). None: the platform does not say.
+    total_original: Decimal | None = None
+    total_current: Decimal | None = None
+    total_refunded: Decimal | None = None
 
     def __post_init__(self) -> None:
-        _check((self.source_created_at, self.source_updated_at), (self.total,))
+        amounts = (self.total, self.total_original, self.total_current, self.total_refunded)
+        _check((self.source_created_at, self.source_updated_at), amounts)
 
 
 @dataclass(frozen=True, repr=False)
@@ -144,6 +150,12 @@ class ShopNotActiveError(TemporaryError):
     kind = "shop_not_active"
 
 
+class NoReaderError(ReadError):
+    """This version of the connector has no client for the platform. The event waits and loses no try."""
+
+    kind = "no_reader"
+
+
 class ThrottledError(ReadError):
     """The platform or our own budget asks for a wait."""
 
@@ -179,7 +191,11 @@ class Reader(Protocol):
         A Stock must be complete or contain the level at `request.source_location_id`. If that level does not
         exist, only a complete list can prove it. The worker retries any other answer and gives up at the end.
 
-        An answer with any error is a ReadError, never None: None can mark a row as gone.
+        WooCommerce sends product events with the id of a variation. The answer is then the parent product, with
+        the id of the parent. In every other case the answer must have the id that was asked for.
+
+        An answer with any error is a ReadError, never None: None can mark a row as gone. A refused permission or
+        an outage must not look like None.
         The call must end within `timeout_seconds` in total, retries and token requests included.
         The worker cannot interrupt it.
         """

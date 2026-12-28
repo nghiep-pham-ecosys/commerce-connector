@@ -4,8 +4,9 @@
   and the worker of section 3 ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2),
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4),
   [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5)), and the Shopify client of section 5
-  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The worker has only a fake reader until the mappers of
-  [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) exist. Everything else is planned.
+  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). The mappers of
+  [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) are built too, so the worker processes the
+  events of Shopify shops. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -182,10 +183,10 @@ A delete that was read just after such a step would then count as older, and the
 **Parent and children.** They are written as one set, and only if the parent's new state wins. Order lines are
 replaced as a set. Variants, and stock levels of an item, that are missing from a complete read get `gone_at`. A
 partial or paged list of children never counts as complete: what it lists is stored, nothing is removed, and the event
-is closed as `applied_partly`. Stock has one exception: a partial list without the location of the event says nothing
-about the event, so the event is retried as `partial_read`. The reader gets that location and must return its level or a
-complete list. For a location that was disconnected, only a complete list will do. If a product is gone, its variants are gone too. Its stock levels are not touched; their
-own events and the full comparison do that.
+is closed as `applied_partly`. There is one exception: a partial list without the location of a stock event, or without
+the variation of a WooCommerce event, says nothing about the event, so the event is retried as `partial_read`. The reader gets that location and must return its level or a
+complete list. For a location that was disconnected, only a complete list will do. If a product is gone, its variants
+are gone too. Its stock levels are not touched; their own events and the full comparison do that.
 
 A variant can move to another product. The two products have no common lock and their source times do not compare. So a
 product takes a variant from another one only with a higher read number. If the other product holds it live from a later
@@ -202,6 +203,11 @@ that started earlier could then insert the row and bring a deleted order to life
   resource with a lower number is open: another event that is claimed. A read with a higher number started later and
   cannot bring old news. A claimed event without a visible number counts as lower, because its number may not be
   committed yet.
+- In WooCommerce the event of a variation reads its product, and before the answer nobody knows which one. So for a
+  WooCommerce product every open product read of the shop with a lower number counts. The price is a retry that was not
+  needed now and then.
+- The delete event of a variation finds the product through the stored variation. The worker looks at the claim and
+  again in the apply. If the variation was stored in between, the event is retried as `overlapping_read`.
 - The same holds for a complete stock read without any level, if no level is stored.
 - A stock read that is older than a stored level of the item, and lists a location that is not stored, is retried too.
   The newer read may have found that location gone.
@@ -217,6 +223,23 @@ overlap of its own reads with a delete event.
 - WooCommerce returns the status `trash`. Its delete event means "moved to trash"
   ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php), `order.deleted`), and the
   [read by id](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) still finds a trashed order.
+
+**The product of a deleted WooCommerce variation.** A product that is deleted without the trash sends no delete event
+of its own; only its variations do
+([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php),
+`is_valid_variation_delete_action`). So after the delete event of a stored variation, the worker reads the variation
+and then its product, both by id. If both reads are empty, the first case above counts for both: they are marked as gone.
+
+- Why this is proof enough: the rule needs a delete event because an empty read alone can have another cause. Here a
+  delete event came for a part of this product, the variation is gone as the event said, and the product has its own
+  empty read by id. The deletion of the product is the known cause of exactly this.
+- A wrong permission or an outage does not look like this. The reader must return an error for them and may return
+  "nothing" only if the platform says that the id does not exist. An error in either read changes nothing.
+- Without a delete event, two empty reads prove nothing.
+- A wrong mark is not final: the next successful read of the product clears it.
+- What stays open: a product whose variations are not stored or that has none, and a product that still existed when the
+  event of its last variation was handled. No event tells about them. The full comparison
+  ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)) must find them.
 
 Any other empty answer is recorded as "not visible": the row stays as it is, and the event is closed with the outcome
 `not_visible`. So is an empty answer for an order outside the visible window,
@@ -234,7 +257,7 @@ reason.
 **Retries.** `attempts` goes up at claim time, so an event that kills the process also runs out of tries. After the last
 of 20 tries the event moves to the dead-letter list, which is a status in the same table, with an error class
 and no payload. If the last try ended in a crash, the claim step moves it there. The next claim of any worker then logs
-how many events of which shop ended that way; the function `take_unlogged_dead` returns each one once. The reader knows four kinds of errors:
+how many events of which shop ended that way; the function `take_unlogged_dead` returns each one once. The reader knows these kinds of errors:
 
 | What happened | Answer |
 |---|---|
@@ -242,7 +265,8 @@ how many events of which shop ended that way; the function `take_unlogged_dead` 
 | throttled, with a wait | waits as long as asked, plus up to a quarter as jitter. A wait above 1 h is cut to 1 h. The try is given back 50 times and counted in `waits`. After that each throttle uses up a try, so the event cannot go round for ever |
 | access refused | the shop becomes `authorize_again`, so all its events wait. The try is given back. A shop paused by hand stays `paused`. If the shop was authorised again since the claim, its status stays as it is (see below) |
 | our own setup is at fault, for example a wrong client secret | like temporary, with the class `setup`. It never stops a shop |
-| permanent | dead at once, because another try changes nothing |
+| permanent, also an answer that the mapper cannot read | dead at once, because another try changes nothing |
+| no client for this platform in this version | waits 30 to 60 minutes. The try is given back. Each worker process logs one warning per shop |
 | any other exception, in the reader or in the apply | like temporary, with the class name of the exception, never its text |
 | the shop is not active when the read ends | nothing is written, the try is given back. Somebody may have paused it because its address is wrong |
 
