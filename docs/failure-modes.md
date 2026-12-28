@@ -41,6 +41,8 @@ secret that was copied to another shop is refused, and personal data in a body r
 | F14 | The sender's time limit passes | The delivery counts as failed | The intake stores and answers; all other work comes later | [#3] | [tested](../tests/test_intake.py) (`NoProcessingTest`) |
 | F15 | The database is down during a delivery | The event is lost | 503, never a false 200; Shopify sends again, reconciliation covers WooCommerce | [#3] | [tested](../tests/test_intake.py) (`DatabaseFailureTest`) |
 | F36 | A WooCommerce delete event has no modified time | The insert fails, or duplicates are not caught | The fixed text `none` stands in the key | [#3] | [tested](../tests/test_intake.py) (`DuplicateTest`) |
+| F47 | The database connection goes silent, also during the commit | Request threads wait for ever and the intake stops | One deadline in the client over all database work, then 503; an event that was stored anyway is found as a duplicate | [#3] | [tested](../tests/test_intake.py) (`SilentDatabaseTest`) |
+| F48 | Many senders open a connection and stop sending | No place is left for real deliveries | A connection limit and a short timeout; a proxy in front must do the rest | [#3] | [tested](../tests/test_intake.py) (`SlowSenderTest`), without a proxy |
 
 ## Worker
 
@@ -89,6 +91,10 @@ secret that was copied to another shop is refused, and personal data in a body r
 
 - **A person with full access to the machine** can read the key and the database.
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.
+- **`Expect: 100-continue` with an empty body** gets no final answer from the web server. The connection is closed
+  after the 15 s without traffic. A webhook always has a body, so no delivery is lost.
+- **A very long chunk line** in a request without `Content-Length` costs the web server CPU time before the body limit
+  applies. The proxy in front should send requests on with a `Content-Length`.
 - **Loss of the database.** The model can be read again from the shops, but only as far back as the platform allows.
   Older orders would be lost, so a real deployment needs backups.
 - **Retention of old events, removal of a shop's data after an uninstall and the Shopify privacy topics** are out of

@@ -168,8 +168,11 @@ Keep it in a password manager. Without it the stored secrets cannot be read.
 | `POST /webhooks/woocommerce/<key>` | one WooCommerce shop; the key is the `shop_key` of its row |
 
 - There is no command to connect a shop yet. The tests write the rows of a shop and its webhook secret themselves.
-- The intake speaks plain HTTP. A public address needs a proxy or a tunnel with HTTPS in front of it. That proxy must
-  not log the path, because it holds the key of a WooCommerce shop.
+- The intake speaks plain HTTP. A public address needs a proxy or a tunnel with HTTPS in front of it. That proxy must:
+  - buffer each request completely before it passes it on, and limit the number of connections. The intake alone
+    holds at most 200 connections, and a sender that drips single bytes can keep one open;
+  - not log the path, because it holds the key of a WooCommerce shop.
+- A setting that cannot work stops the start with a message that names the variable, never its value.
 - WooCommerce shows an error when you save a new webhook, because its first ping has no signature
   ([ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md#2-intake-verify-find-store-answer)).
 
