@@ -4,7 +4,8 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 
 Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://github.com/nghiep-pham-ecosys) workspace.
 
-> **Design stage.** This repo holds a design and no connector code yet. Everything below is planned.
+> **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner and
+> the functions that find a shop and claim an event. Nothing talks to a shop yet; everything else below is planned.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -44,7 +45,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector[Connector, planned]
+    subgraph connector["Connector (planned)"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -52,7 +53,7 @@ flowchart LR
         M[Mappers: drop personal fields]
     end
 
-    subgraph pg[Postgres with row level security]
+    subgraph pg["Postgres with row level security (tables built, findings planned)"]
         E[(Event queue)]
         D[(Common model)]
         F[(Findings)]
@@ -85,7 +86,7 @@ flowchart LR
 | [ADR 0001](docs/adr/0001-stack-and-tenancy.md) | Which tools, how tenants are kept apart, how tokens are kept |
 | [ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md) | How events come in, and why the copy ends up correct |
 | [Data model](docs/data-model.md) | Which tables and fields, and what is left out |
-| [Failure modes](docs/failure-modes.md) | What can go wrong, the planned answer and the issue that brings the test |
+| [Failure modes](docs/failure-modes.md) | What can go wrong, the answer, and the test or the issue that brings it |
 
 Platform facts in these documents link to an official page and were checked on **2026-12-28**. They can change.
 Facts that are unclear or contradict each other are listed in
@@ -114,22 +115,44 @@ Facts that are unclear or contradict each other are listed in
 
 ## Quick start
 
-There is nothing to run yet except the repo checks.
+You need Docker with Compose, Python 3.12 and [mise](https://mise.jdx.dev/). There is no connector to start yet. You
+can create the database and run the tests.
 
 ```sh
-mise install   # just, gitleaks and actionlint at the pinned versions (.mise.toml)
-just ci        # unit tests, workflow lint and secret scan, the same as CI
+mise install      # just, uv, gitleaks and actionlint at the pinned versions (.mise.toml)
+just db-up        # Postgres 18 on 127.0.0.1:55440
+just db-migrate   # roles, development database and tables
+just ci           # all tests, workflow lint and secret scan, the same as CI
+just db-down      # stop Postgres; the data stays in its volume
 ```
+
+The tests create their own databases and drop them. Without Postgres they fail; they are never skipped.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `CONNECTOR_DB_HOST` | `127.0.0.1` | database server |
+| `CONNECTOR_DB_PORT` | `55440` | its port, also for Compose |
+| `CONNECTOR_DB_NAME` | `commerce_connector` | development database |
+| `CONNECTOR_DB_ADMIN_PASSWORD` | `local-dev-only` | superuser `postgres`; only the setup and the tests use it |
+| `CONNECTOR_DB_OWNER_PASSWORD` | `local-dev-only` | `connector_owner`, runs the migrations |
+| `CONNECTOR_DB_APP_PASSWORD` | `local-dev-only` | `connector_app`, used by the connector |
+
+The default password is a throwaway value for a database that only your machine can reach. The code refuses it for any
+other host. The admin password is stored in the volume at the first start, so a later change of the variable has no
+effect on it.
 
 ## Layout
 
 | Path | What |
 |---|---|
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner) |
+| `src/commerce_connector/migrations/` | numbered SQL files, forward only |
+| `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |
 | `project.yaml` | project card: name, area, status, stack, highlights, links, visibility |
 | `CLAUDE.md` | agent notes; the workspace rules in `ecosys` apply |
 | `.github/workflows/` | `ci` (jobs `test`, `gitleaks`, `actionlint`, aggregate `ci-result`) and `pr-title` |
-| `tests/` | unit tests (`unittest`, stdlib only) |
+| `tests/` | tests (`unittest`), most of them against a real Postgres |
 | `.copier-answers.yml` | answers for `copier update` from `tmpl-project`; do not edit by hand |
 
 ## Contributing

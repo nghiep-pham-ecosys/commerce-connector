@@ -1,6 +1,7 @@
 # ADR 0002: Webhook intake and reconciliation
 
-- **Status:** Accepted as a design. No code exists yet; every part is planned.
+- **Status:** Accepted as a design. Only the event table and the claim function of section 3 exist
+  ([#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2)). Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -84,7 +85,8 @@ the source. A repeated delivery gets a 200 and changes nothing.
 
 1. **Claim.** A short transaction takes one due event with `FOR UPDATE SKIP LOCKED`, writes a lease and a random claim
    token, and commits. The shop with the oldest `last_claimed_at` comes first, so a busy shop cannot block the others.
-   The claim skips shops that are not active, so the events of a paused shop wait and lose no try.
+   The claim skips shops that are not active, so the events of a paused shop wait and lose no try. It never waits for
+   another worker: if the shop row is locked, `last_claimed_at` is left alone.
 2. **Read.** The worker asks the platform for the resource. No database transaction is open during this call.
 3. **Apply.** One transaction closes the event and writes the common model.
 

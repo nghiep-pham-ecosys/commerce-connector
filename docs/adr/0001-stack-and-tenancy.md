@@ -1,6 +1,7 @@
 # ADR 0001: Stack and tenancy
 
-- **Status:** Accepted as a design. No code exists yet; every part is planned.
+- **Status:** Accepted. Issue [#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2) built the first
+  tables, the roles, the migration runner and three of the four router functions. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform and tool page linked here
@@ -58,15 +59,17 @@ nothing (section 3).
 - Foreign keys and unique keys include `tenant_id`. Postgres
   [does not apply row security to these checks](https://www.postgresql.org/docs/18/ddl-rowsecurity.html), so a key
   without it could link to, or reveal, a row of another tenant.
-- One exception: the normalised shop address is unique in the whole system. A second tenant that tries to connect the
-  shop learns that it is taken. This is accepted. For WooCommerce the address is separate from the random webhook key.
+- Two exceptions in the table `shop`: the normalised shop address is unique in the whole system, and the shop key is
+  unique per platform, because the intake looks for it before the tenant is known. A second tenant that tries to
+  connect the shop learns that it is taken. This is accepted. For WooCommerce the address is separate from the random
+  webhook key.
   Two different addresses that lead to the same site are not detected.
 
 Three database roles:
 
 | Role | Rights |
 |---|---|
-| `connector_owner` | owns the tables and runs migrations; the forced policy applies to it too |
+| `connector_owner` | owns the tables and runs migrations; the forced policy applies to it too. It may switch to `connector_router`, only to hand over the functions |
 | `connector_app` | used by all three processes; owns nothing and has no `BYPASSRLS` |
 | `connector_router` | cannot log in; has `BYPASSRLS`; owns the four functions below and nothing else |
 
@@ -87,6 +90,12 @@ They return ids only. They follow the Postgres advice on
 - `BYPASSRLS` gives no table rights, so `connector_router` gets narrow ones: read `shop`, `raw_event` and
   `reconciliation_run`; update `raw_event` and the column `shop.last_claimed_at`.
 - `connector_app` is not a member of `connector_router` or `connector_owner`.
+- `connector_owner` is a member of `connector_router` without `INHERIT`. A migration needs this to make
+  `connector_router` the owner of a function. A migration that switches the role on purpose can therefore pass the
+  policies, so migrations need a review.
+
+The function that lists shops due for reconciliation, and the right to read `reconciliation_run`, come with that table
+([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)).
 
 **Tests connect as `connector_app`.** The default user of the Docker image is a superuser and passes every policy, so
 an isolation test with that user proves nothing. The test that looks for missing policies has a short list of named

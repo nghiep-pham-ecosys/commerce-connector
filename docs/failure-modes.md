@@ -4,16 +4,19 @@ What can go wrong and how the design answers. The reasons are in
 [ADR 0001](adr/0001-stack-and-tenancy.md) and [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md),
 with links to the official pages (checked on 2026-12-28).
 
-**Status of every row: planned.** No handling is built and none is proven. Issue [#9] replaces "planned" with a link
-to the test.
+**Status.** "Tested" links to the test that proves the handling. "Planned" means that the handling is not complete and
+not proven. Each issue updates its own rows, and [#9] checks that none is left.
+
+The claim function already covers the database part of F19, F20, F37 and F38
+([tests](../tests/test_router_functions.py)). These rows stay "planned" until the worker exists.
 
 ## Tenants and secrets
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
 |---|---|---|---|---|---|
-| F01 | A query has no tenant filter | Another tenant's orders are shown | Forced row level security; no tenant set means no rows | [#2] | planned |
-| F02 | A new table has no policy | The table is open to every tenant | A test lists all tables and fails if a policy is missing | [#2] | planned |
-| F03 | A pooled connection keeps the last tenant | The next request reads as the wrong tenant | The tenant is set per transaction and ends with it | [#2] | planned |
+| F01 | A query has no tenant filter | Another tenant's orders are shown | Forced row level security; no tenant set means no rows | [#2] | [tested](../tests/test_tenancy.py) (`TenantIsolationTest`) |
+| F02 | A new table has no policy | The table is open to every tenant | A test lists all tables and fails if a policy is missing | [#2] | [tested](../tests/test_tenancy.py) (`PolicyCheckTest`) |
+| F03 | A pooled connection keeps the last tenant | The next request reads as the wrong tenant | The tenant is set per transaction and ends with it | [#2] | [tested](../tests/test_tenancy.py) (`TenantTransactionTest`) |
 | F04 | A token appears in a log or an error | Anyone who reads the log can read the shop | Secret values have a masked text form; bodies are not logged | [#5] | planned |
 | F05 | A stored token is copied to another row | One shop's token is used for another shop | Tenant and shop are inside the encrypted text and are checked | [#5] | planned |
 | F06 | Two processes refresh a token at once | Each result retires the other; the shop is locked out | One lock per shop, also for the first token; the second caller finds the new token | [#5] | planned |
