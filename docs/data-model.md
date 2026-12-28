@@ -67,6 +67,8 @@ erDiagram
         uuid claim_token
         text error_class "of the last failed try"
         text outcome "only when done"
+        bigint read_number "newest read for this event"
+        boolean dead_logged "a worker wrote it to its log"
     }
     PRODUCT {
         uuid id PK
@@ -77,6 +79,7 @@ erDiagram
         text status
         text source_status
         timestamptz source_updated_at
+        bigint read_number "which read is later"
         timestamptz fetched_at
         timestamptz gone_at
     }
@@ -91,6 +94,7 @@ erDiagram
         numeric price
         text currency
         timestamptz source_updated_at
+        bigint read_number "which read is later"
         timestamptz fetched_at
         timestamptz gone_at
     }
@@ -106,6 +110,7 @@ erDiagram
         text currency
         timestamptz source_created_at
         timestamptz source_updated_at
+        bigint read_number "which read is later"
         timestamptz fetched_at
         timestamptz gone_at
     }
@@ -130,6 +135,7 @@ erDiagram
         text source_location_id
         numeric available "null means not tracked"
         timestamptz source_updated_at
+        bigint read_number "which read is later"
         timestamptz fetched_at
         timestamptz gone_at
     }
@@ -192,8 +198,9 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
 - **Source.** Shop data keeps the id and the time of the platform. The source id is unique within a tenant and a shop
   (for a line: within its order). It is text, because Shopify and WooCommerce use different forms. A line takes its
   source time from its order. If a platform gives no time for a row, the time of its parent is used.
-- **Two times.** `source_updated_at` is the platform's time. `fetched_at` is when our read started. Together they
-  decide which state is newer
+- **Source time and read number.** `source_updated_at` is the platform's time. `read_number` comes from one sequence for
+  the whole database and is taken before a read starts. Together they decide which state is newer. `fetched_at` is the
+  clock at that moment. It is for people and for the visible window; it decides no order, because a clock can step back
   ([ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
 - **UTC.** All times are `timestamptz`. The WooCommerce mapper reads the GMT fields.
 - **Money.** `numeric` with a currency next to it, `Decimal` in Python, never a float. WooCommerce sends money as
@@ -219,7 +226,7 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
 | `not_visible` | the read was empty and proves nothing; the row, if there is one, was kept |
 
 `error_class` says why an event waits for another try or is dead: `temporary`, `throttled`, `access`, `permanent`,
-`stale_read`, `overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
+`stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
 `out_of_tries`. `next_attempt_at` of a closed event is the time when the worker closed it.
 
 `gone_at` is the start of the newest read that found the row gone, not the time of the delete in the shop.

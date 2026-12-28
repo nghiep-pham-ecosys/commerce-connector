@@ -9,6 +9,7 @@ import sys
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -58,13 +59,15 @@ class WorkerTest(MigratedDatabaseTest):
         shop: UUID | None = None,
         tenant: UUID | None = None,
     ) -> UUID:
+        # Due since a minute: with "now" the event is not due if the clock of this machine steps back.
         tenant = tenant or self.acme
         return self.as_tenant(
             tenant,
             """
             insert into raw_event
-                (tenant_id, shop_id, delivery_key, topic, source_id, source_location_id, source_updated_at)
-            values (%s, %s, %s, %s, %s, %s, %s) returning id
+                (tenant_id, shop_id, delivery_key, topic, source_id, source_location_id, source_updated_at,
+                 next_attempt_at)
+            values (%s, %s, %s, %s, %s, %s, %s, now() - interval '1 minute') returning id
             """,
             (
                 tenant,
@@ -84,10 +87,13 @@ class WorkerTest(MigratedDatabaseTest):
         return self.as_tenant(self.acme, query, params)
 
     def end_lease(self, event_id: UUID) -> None:
-        self.rows("update raw_event set lease_until = now() where id = %s and status = 'claimed'", event_id)
+        self.rows(
+            "update raw_event set lease_until = now() - interval '1 minute' where id = %s and status = 'claimed'",
+            event_id,
+        )
 
     def make_due(self) -> None:
-        self.rows("update raw_event set next_attempt_at = now() where status = 'pending'")
+        self.rows("update raw_event set next_attempt_at = now() - interval '1 minute' where status = 'pending'")
 
     def live(self, table: str = "shop_order", source_id: str = "1001") -> bool | None:
         """None if there is no row."""
@@ -127,10 +133,33 @@ class WorkerTest(MigratedDatabaseTest):
             worker.fail(claim, error)
         return self.event(claim.event_id)
 
+    @contextmanager
+    def held_before_commit(self):
+        """A worker that stops between its last statement and the commit."""
+        holder, written, go_on = self.new_worker(), threading.Event(), threading.Event()
+        original = holder._let_go
+
+        def let_go(*arguments) -> None:
+            original(*arguments)
+            written.set()
+            go_on.wait(10)
+
+        holder._let_go = let_go
+        try:
+            yield holder, written, go_on
+        finally:
+            go_on.set()
+
+    def wait_until_blocked(self) -> None:
+        admin, deadline = self.connect(db.ADMIN_ROLE), time.monotonic() + 8
+        query = "select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
+        while not admin.execute(query).fetchone():
+            self.assertLess(time.monotonic(), deadline, "the second worker never waited for the first")
+            time.sleep(0.01)
+
 
 class ApplyTest(WorkerTest):
     def test_order_with_lines(self) -> None:
-        before = self.app.execute("select clock_timestamp()").fetchone()[0]
         self.assertEqual(self.run_event(order(minutes=5), minutes=5), ("done", "applied"))
         row = self.rows(
             """
@@ -145,7 +174,9 @@ class ApplyTest(WorkerTest):
             ),
             [(line, SKU, TITLE, Decimal(2), PRICE, at(5)) for line in ("L1", "L2")],
         )
-        self.assertGreater(self.rows("select fetched_at from shop_order")[0][0], before)
+        # The clock can step, so this is only roughly now.
+        near = "select fetched_at between now() - interval '1 minute' and now() + interval '1 minute' from shop_order"
+        self.assertEqual(self.rows(near), [(True,)])
         self.assertEqual(
             self.rows("select attempts, lease_until, claim_token, error_class from raw_event"), [(1, None, None, None)]
         )
@@ -195,15 +226,17 @@ class ApplyTest(WorkerTest):
             (self.acme, self.shop, "woocommerce", ORDER, "1001"),
         )
 
-    def test_fetched_at_is_before_the_read(self) -> None:
+    def test_number_is_taken_and_visible_before_the_read(self) -> None:
         during = []
 
         def look():
-            during.append(self.app.execute("select clock_timestamp()").fetchone()[0])
+            during.append(self.rows("select read_number from raw_event")[0][0])
+            during.append(self.app.execute("select nextval('read_number_seq')").fetchone()[0])
             return order()
 
         self.run_event(look)
-        self.assertLess(self.rows("select fetched_at from shop_order")[0][0], during[0])
+        self.assertEqual(self.rows("select read_number from shop_order"), [(during[0],)])
+        self.assertLess(during[0], during[1])
 
     def test_wrong_resource_from_the_reader_is_not_stored(self) -> None:
         for wrong in (order("1002"), product("1001")):
@@ -242,13 +275,12 @@ class NewerStateTest(WorkerTest):
                     self.finish(read)
                 self.assertEqual(self.rows("select total from shop_order where source_id = %s", source_id), [(2,)])
 
-    def test_same_source_time_and_same_read_time_keeps_the_first(self) -> None:
+    def test_same_source_time_and_same_number_keeps_the_first(self) -> None:
         # Equal is not newer. Two reads cannot be told apart then, so nothing moves.
         first = self.start_read(order(total=Decimal(1)))
         self.finish(first)
-        self.rows("update shop_order set fetched_at = now()")
         second, _ = self.start_read(None)
-        self.rows("update shop_order set fetched_at = %s", second.read.fetched_at)
+        self.rows("update shop_order set read_number = %s", second.read.read_number)
         self.assertEqual(self.finish((second, order(total=Decimal(2)))), ("done", "older"))
         self.assertEqual(self.rows("select total from shop_order"), [(1,)])
 
@@ -302,29 +334,35 @@ class NewerStateTest(WorkerTest):
         self.assertEqual(self.event(old[0].event_id, "error_class"), ("overlapping_read",))
         self.assertEqual(self.rows("select source_location_id, available from inventory_level"), [("A", 2)])
 
-    @contextmanager
-    def held_before_commit(self):
-        """A worker that stops between its last statement and the commit."""
-        holder, written, go_on = self.new_worker(), threading.Event(), threading.Event()
-        original = holder._let_go
+    def test_clock_that_steps_back_changes_nothing(self) -> None:
+        """The first read of each case happened while the clock was 2 s ahead."""
 
-        def let_go(*arguments) -> None:
-            original(*arguments)
-            written.set()
-            go_on.wait(10)
+        def clock_was_ahead(table: str) -> None:
+            self.rows(f"update {table} set fetched_at = fetched_at + interval '2 seconds'")
 
-        holder._let_go = let_go
-        try:
-            yield holder, written, go_on
-        finally:
-            go_on.set()
-
-    def wait_until_blocked(self) -> None:
-        admin, deadline = self.connect(db.ADMIN_ROLE), time.monotonic() + 8
-        query = "select 1 from pg_stat_activity where datname = current_database() and wait_event_type = 'Lock'"
-        while not admin.execute(query).fetchone():
-            self.assertLess(time.monotonic(), deadline, "the second worker never waited for the first")
-            time.sleep(0.01)
+        with self.subTest("deleted order"):
+            self.run_event(order(minutes=1))
+            clock_was_ahead("shop_order")
+            self.assertEqual(self.run_event(None, topic="order.deleted"), ("done", "gone"))
+        with self.subTest("restored order"):
+            clock_was_ahead("shop_order")
+            self.assertEqual(self.run_event(order(minutes=1), topic="order.restored"), ("done", "applied"))
+        with self.subTest("change without a new source time"):
+            clock_was_ahead("shop_order")
+            self.assertEqual(self.run_event(order(minutes=1, total=Decimal(7)))[1], "applied")
+        with self.subTest("deleted product"):
+            self.run_event(product(minutes=1), topic="product.updated", source_id="501")
+            clock_was_ahead("product")
+            clock_was_ahead("variant")
+            self.assertEqual(self.run_event(None, topic="product.deleted", source_id="501")[1], "gone")
+            self.assertEqual(self.rows("select 1 from variant where gone_at is null"), [])
+        with self.subTest("removed and new location"):
+            update = {"topic": "inventory_levels/update", "source_id": "701", "location": "A"}
+            self.run_event(stock({"A": (1, 1), "B": (1, 1)}), **update)
+            clock_was_ahead("inventory_level")
+            self.assertEqual(self.run_event(stock({"A": (1, 1), "C": (1, 1)}), **update), ("done", "applied"))
+            live = self.rows("select source_location_id from inventory_level where gone_at is null order by 1")
+            self.assertEqual(live, [("A",), ("C",)])
 
     def test_any_order_of_arrival_gives_the_same_state(self) -> None:
         seed = random.randrange(10**6)
@@ -355,9 +393,12 @@ class NewerStateTest(WorkerTest):
             else:
                 state = stock({child: (step, minutes) for child in children}, source_id)
             topic = topics[deleted and step == count - 1]
-            reads.append(
-                self.start_read(state, topic=topic, source_id=source_id, location="A" if resource is STOCK else None)
+            claim, _ = self.start_read(
+                None, topic=topic, source_id=source_id, location="A" if resource is STOCK else None
             )
+            # The clock of the server may step back and forth. Only the order of the reads counts.
+            wrong = claim.read.fetched_at + timedelta(seconds=rng.uniform(-2, 2))
+            reads.append((replace(claim, read=replace(claim.read, fetched_at=wrong)), state))
         last = reads[-1][1]
         rng.shuffle(reads)
         for read in reads:
@@ -425,6 +466,73 @@ class ChildrenTest(WorkerTest):
         self.assertEqual(self.variants(), {"OTHER": True, "V1": False, "V2": True})
         self.run_event(product(minutes=4, variants=("V1",)), **event)
         self.assertEqual(self.variants(), {"OTHER": True, "V1": True, "V2": False})
+
+    def move_event(self, product_id: str) -> dict:
+        return {"topic": "product.updated", "source_id": product_id}
+
+    def holder_of(self, variant: str) -> tuple[str, bool]:
+        return self.rows(
+            """
+            select p.source_id, v.gone_at is null from variant v join product p on p.id = v.product_id
+            where v.source_id = %s
+            """,
+            variant,
+        )[0]
+
+    def test_slow_older_read_does_not_take_a_moved_variant_back(self) -> None:
+        self.run_event(product("A", variants=("V9",)), **self.move_event("A"))
+        # The slow read of A is an edit with a newer time, so A itself wins. Its variant V9 does not.
+        slow = self.start_read(product("A", minutes=5, variants=("V8", "V9")), **self.move_event("A"))
+        self.finish(self.start_read(product("B", minutes=2, variants=("V9",)), **self.move_event("B")))
+        self.assertEqual(self.finish(slow), ("done", "applied"))
+        self.assertEqual((self.holder_of("V9"), self.holder_of("V8")), (("B", True), ("A", True)))
+        self.assertEqual(self.rows("select source_updated_at from variant where source_id = 'V9'"), [(at(2),)])
+        self.finish(self.start_read(product("A", minutes=6, variants=("V8",)), **self.move_event("A")))
+        self.assertEqual(self.holder_of("V9"), ("B", True))
+
+    def test_variants_follow_their_product_when_its_source_time_wins(self) -> None:
+        early = self.start_read(product("A", minutes=5, variants=("V9",)), **self.move_event("A"))
+        late_but_stale = self.start_read(product("A", minutes=1, variants=("V9",)), **self.move_event("A"))
+        self.finish(late_but_stale)
+        self.assertEqual(self.finish(early), ("done", "applied"))
+        self.assertEqual(self.rows("select source_updated_at from variant"), [(at(5),)])
+
+    def test_moved_variant_goes_to_the_later_read(self) -> None:
+        self.run_event(product("A", minutes=9, variants=("V9",)), **self.move_event("A"))
+        self.assertEqual(self.run_event(product("B", minutes=1, variants=("V9",)), **self.move_event("B"))[0], "done")
+        self.assertEqual(self.holder_of("V9"), ("B", True))
+
+    def test_variant_that_another_product_found_gone_is_read_again(self) -> None:
+        for name, now_listed in (("it moved to us", True), ("it was removed", False)):
+            with self.subTest(name):
+                self.run_event(product("A", variants=("V9",)), **self.move_event("A"))
+                slow = self.start_read(product("B", minutes=1, variants=("V9",)), **self.move_event("B"))
+                self.run_event(product("A", variants=()), **self.move_event("A"))
+                self.assertEqual(self.finish(slow), ("pending", None))
+                self.assertEqual(self.event(slow[0].event_id, "error_class"), ("overlapping_read",))
+                self.assertEqual(self.holder_of("V9"), ("A", False))
+                self.reader.set(PRODUCT, "B", product("B", minutes=1, variants=("V9",) if now_listed else ()))
+                self.make_due()
+                self.worker.step()
+                self.assertEqual(self.event(slow[0].event_id), ("done", "applied"))
+                self.assertEqual(self.holder_of("V9"), ("B", True) if now_listed else ("A", False))
+
+    def test_partial_stock_without_the_location_of_the_event_is_retried(self) -> None:
+        self.run_event(stock({"A": (1, 1)}), topic="inventory_levels/update", source_id="701", location="A")
+        partial = stock({"B": (2, 2)}, complete=False)
+        for action in ("update", "disconnect"):
+            with self.subTest(action):
+                event = {"topic": f"inventory_levels/{action}", "source_id": "701", "location": "A"}
+                self.assertEqual(self.run_event(partial, **event), ("pending", None))
+                waiting = self.rows("select error_class from raw_event where status = 'pending'")
+                self.assertEqual(waiting, [("partial_read",)])
+                self.assertEqual(self.levels(), {"A": True, "B": True}, "what it lists is stored")
+                self.assertEqual(self.reader.requests[-1].source_location_id, "A")
+                self.reader.set(STOCK, "701", stock({"B": (2, 2)}))
+                self.make_due()
+                self.worker.step()
+                self.assertEqual(self.levels(), {"A": False, "B": True})
+                self.run_event(stock({"A": (1, 1)}), **event | {"topic": "inventory_levels/connect"})
 
     def test_removed_stock_location_and_incomplete_list(self) -> None:
         event = {"topic": "inventory_levels/update", "source_id": "701", "location": "A"}
@@ -576,6 +684,36 @@ class GoneTest(WorkerTest):
         self.assertEqual(self.event(deleted[0].event_id), ("done", "gone"))
         self.assertIs(self.live(), False)
 
+    def test_read_that_started_later_is_no_overlap(self) -> None:
+        deleted = self.start_read(None, topic="order.deleted")
+        self.start_read(None, topic="order.updated")
+        self.assertEqual(self.finish(deleted), ("done", "not_visible"))
+
+    def test_claim_without_a_visible_number_counts_as_overlap(self) -> None:
+        # Its number may be lower than ours and not committed yet.
+        deleted = self.start_read(None, topic="order.deleted")
+        other = self.start_read(None, topic="order.updated")
+        self.rows("update raw_event set read_number = null where id = %s", other[0].event_id)
+        self.assertEqual(self.finish(deleted), ("pending", None))
+
+    def test_disconnect_waits_for_the_writer_of_the_item(self) -> None:
+        event = {"source_id": "701", "location": "A"}
+        slow = self.start_read(stock({"A": (1, 1)}), topic="inventory_levels/update", **event)
+        gone = self.start_read(None, topic="inventory_levels/disconnect", **event)
+        results = {}
+        with self.held_before_commit() as (holder, written, go_on):
+            a = threading.Thread(target=lambda: holder.apply(*slow))
+            a.start()
+            self.assertTrue(written.wait(10))
+            b = threading.Thread(target=lambda: results.update(gone=self.finish(gone)))
+            b.start()
+            self.wait_until_blocked()
+            go_on.set()
+            a.join(10), b.join(10)
+        # With the lock it sees the new row at once and needs no second read.
+        self.assertEqual(results["gone"], ("done", "gone"))
+        self.assertEqual(self.rows("select gone_at is null from inventory_level"), [(False,)])
+
     def test_empty_stock_waits_for_a_read_that_started_before(self) -> None:
         event = {"source_id": "701", "location": "A"}
         slow = self.start_read(stock({"A": (1, 1)}), topic="inventory_levels/update", **event)
@@ -624,6 +762,27 @@ class StaleReadTest(WorkerTest):
             self.worker.step()
         self.assertEqual(self.event(event, "status, attempts, error_class"), ("dead", 2, "stale_read"))
         self.assertEqual(self.order_minutes(), 4)
+
+    def test_old_answer_for_a_change_that_is_stored_is_older(self) -> None:
+        self.run_event(order(minutes=5))
+        self.assertEqual(self.run_event(order(minutes=4), minutes=5 + 0.5 / 60), ("done", "older"))
+        self.assertEqual(self.run_event(order(minutes=4), minutes=6), ("pending", None))
+        event = {"topic": "inventory_levels/update", "source_id": "701", "location": "B"}
+        self.run_event(stock({"A": (1, 1), "B": (1, 5)}), **event)
+        self.assertEqual(self.run_event(stock({"A": (1, 1), "B": (1, 4)}), minutes=5, **event)[0], "done")
+        # The new time of another location says nothing about this one.
+        self.run_event(stock({"A": (1, 9), "B": (1, 5)}), **event)
+        self.assertEqual(self.run_event(stock({"A": (1, 9), "B": (1, 4)}), minutes=6, **event), ("pending", None))
+
+    def test_old_answer_is_retried_if_the_stored_row_does_not_know_the_change(self) -> None:
+        # Restored without a new source time: the copy has the time of the event, but the row is gone.
+        self.run_event(order(minutes=5, source_status="trash"), topic="order.deleted")
+        self.assertEqual(self.run_event(order(minutes=4), topic="order.restored", minutes=5), ("pending", None))
+        # Deleted: the copy has the time of the event, but the row is live.
+        event = {"source_id": "701", "location": "A"}
+        self.run_event(stock({"A": (1, 5)}), topic="inventory_levels/update", **event)
+        result = self.run_event(stock({"A": (1, 4)}), topic="inventory_levels/disconnect", minutes=5, **event)
+        self.assertEqual(result, ("pending", None))
 
     def test_stock_compares_the_location_of_the_event(self) -> None:
         event = {"topic": "inventory_levels/update", "source_id": "701", "location": "B"}
@@ -720,6 +879,7 @@ class LeaseTest(WorkerTest):
         for number in range(60):
             self.reader.set(ORDER, str(number), order(str(number)))
         applied, lock, errors = [], threading.Lock(), []
+        deadline = time.monotonic() + 45
 
         def work() -> None:
             worker = self.new_worker()
@@ -732,7 +892,8 @@ class LeaseTest(WorkerTest):
 
             worker._let_go = let_go
             try:
-                while self.rows_left():
+                # The limit ends the threads if a fault keeps the events open.
+                while self.rows_left() and time.monotonic() < deadline:
                     worker.step()
             except Exception as error:  # a thread would swallow it
                 errors.append(error)
@@ -770,13 +931,42 @@ class FailureTest(WorkerTest):
                 self.worker.step()
                 waits.append(self.event(event, "extract(epoch from next_attempt_at - clock_timestamp())")[0])
         for wait, expected in zip(waits, (10, 20, 40, 60, 60), strict=True):
-            self.assertTrue(expected - 5 < wait <= expected, waits)
+            self.assertTrue(expected - 5 < wait <= expected + 5, waits)
         # Full jitter: from zero.
         self.assertEqual({call.args[0] for call in uniform.call_args_list}, {0})
         self.assertEqual(self.event(event, "status, attempts, error_class"), ("pending", 5, "temporary"))
         self.make_due()
         self.worker.step()
         self.assertEqual(self.event(event, "status, attempts, error_class"), ("dead", 6, "temporary"))
+
+    def test_outage_of_a_few_hours_is_survived(self) -> None:
+        worker, rng = Worker(self.reader), random.Random(1)  # the real settings
+
+        def hours_until_dead() -> float:
+            seconds, attempts = 0.0, 1
+            with mock.patch.object(worker_module.random, "uniform", rng.uniform):
+                while (ending := worker._retry(mock.Mock(attempts=attempts), "temporary")).status == "pending":
+                    seconds, attempts = seconds + ending.delay, attempts + 1
+            return seconds / 3600
+
+        hours = sorted(hours_until_dead() for _ in range(2000))
+        shortest, median = hours[20], hours[1000]
+        with mock.patch.object(worker_module.random, "uniform", lambda low, high: high):
+            longest = sum(worker._retry(mock.Mock(attempts=n), "temporary").delay for n in range(1, 20)) / 3600
+        print(f"\n  dead after {shortest:.1f} h (1 of 100), {median:.1f} h (median), {longest:.1f} h", file=sys.stderr)
+        # The numbers of ADR 0002, section 3.
+        self.assertGreater(shortest, 3.4)
+        self.assertAlmostEqual(median, 5.7, delta=0.1)
+        self.assertAlmostEqual(longest, 11.4, delta=0.05)
+
+    def test_dead_event_is_logged_once(self) -> None:
+        # The worker that gives up writes the line itself. After a replay the event counts again.
+        with self.assertLogs("commerce_connector.worker", "ERROR") as log:
+            self.run_event(PermanentError())
+            self.worker.step()
+        self.assertEqual(len(log.output), 1)
+        dead_events.replay(self.app, self.acme)
+        self.assertEqual(self.rows("select dead_logged from raw_event"), [(False,)])
 
     def test_permanent_error_is_dead_at_once(self) -> None:
         self.run_event(PermanentError())
@@ -827,7 +1017,7 @@ class FailureTest(WorkerTest):
                 self.event(event, "status, attempts, waits, error_class"), ("pending", 0, number, "throttled")
             )
             wait = self.event(event, "extract(epoch from next_attempt_at - clock_timestamp())")[0]
-            self.assertTrue(15 < wait <= 25, wait)
+            self.assertTrue(15 < wait <= 30, wait)
         self.make_due()
         self.worker.step()
         self.assertEqual(self.event(event, "status, attempts, waits"), ("pending", 1, 3))
@@ -840,7 +1030,7 @@ class FailureTest(WorkerTest):
         self.worker = self.new_worker(throttle_cap=100)
         self.run_event(ThrottledError(10**9))
         wait = self.rows("select extract(epoch from next_attempt_at - clock_timestamp()) from raw_event")[0][0]
-        self.assertTrue(90 < wait <= 125, wait)
+        self.assertTrue(90 < wait <= 130, wait)
 
     def test_access_error_stops_the_shop_and_costs_no_try(self) -> None:
         healthy = self.add_shop(self.acme, "acme-two")
@@ -933,6 +1123,7 @@ class ReplayTest(WorkerTest):
         self.assertFalse(self.worker.step())
         self.assertEqual(dead_events.replay(self.app, self.acme, self.shop), 2)
         self.assertEqual(self.event(event, "status, attempts, waits, error_class"), ("pending", 0, 0, None))
+        self.make_due()
         self.reader.set(ORDER, "1001", order())
         self.assertTrue(self.worker.step() and self.worker.step())
         self.assertEqual(self.event(event)[0], "done")
@@ -1052,10 +1243,11 @@ class LoopTest(WorkerTest):
         self.rows(
             """
             insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id, attempts, next_attempt_at)
-            select %s, %s, n::text, 'order.updated', '1', 8, now() - interval '1 day' from generate_series(1, 150) n
+            select %s, %s, n::text, 'order.updated', '1', %s, now() - interval '1 day' from generate_series(1, 150) n
             """,
             self.acme,
             self.shop,
+            Settings().max_attempts,
         )
         self.assertIsNone(self.new_worker().claim(), "one claim closes only a part of the dead events")
         self.start(db.port())
@@ -1122,6 +1314,13 @@ class ProcessTest(WorkerTest):
             self.end_lease(event)
         self.assertFalse(self.worker.step())
         self.assertEqual(self.event(event, "status, error_class"), ("dead", "lease_expired"))
+        # The claim closed it without a word, so the next step says it. Once.
+        with self.assertLogs("commerce_connector.worker", "ERROR") as log:
+            self.worker.step()
+        self.assertEqual(len(log.output), 1)
+        self.assertIn(f"shop {self.shop}: 1 events ran out of tries", log.output[0])
+        with self.assertNoLogs("commerce_connector.worker", "ERROR"):
+            self.new_worker().step()
 
     def test_signal_during_a_read_finishes_the_event(self) -> None:
         for signum in (signal.SIGTERM, signal.SIGINT):

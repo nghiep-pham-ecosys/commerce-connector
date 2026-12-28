@@ -25,6 +25,7 @@ class ReadRequest:
     platform: str
     resource: Resource
     source_id: str
+    source_location_id: str | None = None  # stock only: the location that the event named
 
 
 def _check(times: tuple = (), amounts: tuple = ()) -> None:
@@ -109,7 +110,7 @@ class StockLevel:
 class Stock:
     source_id: str
     levels: tuple[StockLevel, ...]
-    complete: bool
+    complete: bool  # if False, the level at the requested location must be in the list
 
 
 State = Order | Product | Stock
@@ -154,6 +155,9 @@ class PermanentError(ReadError):
 class Reader(Protocol):
     def read(self, request: ReadRequest, timeout_seconds: float) -> State | None:
         """Return the current state, or None if the platform says that the resource does not exist.
+
+        A Stock must be complete or contain the level at `request.source_location_id`. If that level does not
+        exist, only a complete list can prove it. The worker retries any other answer and gives up at the end.
 
         An answer with any error is a ReadError, never None: None can mark a row as gone.
         The call must end within `timeout_seconds` in total, retries and token requests included.

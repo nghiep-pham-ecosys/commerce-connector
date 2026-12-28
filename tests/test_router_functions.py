@@ -17,6 +17,7 @@ CALLS = {
     "find_shop": "select * from find_shop('woocommerce', 'key-acme')",
     "list_all_shops": "select * from list_all_shops()",
     "claim_event": "select * from claim_event(interval '1 minute', 3)",
+    "take_unlogged_dead": "select * from take_unlogged_dead()",
 }
 
 
@@ -39,6 +40,7 @@ class RouterRightsTest(MigratedDatabaseTest):
                 "find_shop": (shop, ["uuid"]),
                 "list_all_shops": (shop, ["uuid"]),
                 "claim_event": (["event_id", *shop, "claim_token"], ["uuid"]),
+                "take_unlogged_dead": (["event_id", *shop], ["uuid"]),
             },
         )
 
@@ -114,7 +116,9 @@ class ClaimEventTest(MigratedDatabaseTest):
         return self.as_tenant(tenant_id or self.acme, f"select {columns} from raw_event where id = %s", (event_id,))[0]
 
     def end_lease(self, event_id: UUID) -> None:
-        self.as_tenant(self.acme, "update raw_event set lease_until = now() where id = %s", (event_id,))
+        # Well in the past, because the clock of this machine can step back.
+        query = "update raw_event set lease_until = now() - interval '1 minute' where id = %s"
+        self.as_tenant(self.acme, query, (event_id,))
 
     def test_claim_writes_lease_token_and_attempt(self) -> None:
         event = self.add_event(self.acme, self.acme_shop, "D1")
@@ -209,8 +213,9 @@ class ClaimEventTest(MigratedDatabaseTest):
         self.as_tenant(
             self.acme,
             """
-            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id, attempts)
-            select %s, %s, 'X' || n, 'order.updated', '1001', %s from generate_series(1, %s) n
+            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id, attempts, next_attempt_at)
+            select %s, %s, 'X' || n, 'order.updated', '1001', %s, now() - interval '1 hour'
+            from generate_series(1, %s) n
             """,
             (self.acme, self.acme_shop, MAX_ATTEMPTS, count),
         )

@@ -1,10 +1,11 @@
 # ADR 0001: Stack and tenancy
 
 - **Status:** Accepted. Issue [#2](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2) built the first
-  tables, the roles, the migration runner and three of the four router functions. Issue
+  tables, the roles, the migration runner and three of the router functions. Issue
   [#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3) built the intake process and
   the encryption of section 5, without the rotation job. Issue
-  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4) built the worker. Everything else is planned.
+  [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4) built the worker and
+  one more router function. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform and tool page linked here
@@ -76,14 +77,15 @@ Three database roles:
 |---|---|
 | `connector_owner` | owns the tables and runs migrations; the forced policy applies to it too. It may switch to `connector_router`, only to hand over the functions |
 | `connector_app` | used by all three processes; owns nothing and has no `BYPASSRLS` |
-| `connector_router` | cannot log in; has `BYPASSRLS`; owns the four functions below and nothing else |
+| `connector_router` | cannot log in; has `BYPASSRLS`; owns the five functions below and nothing else |
 
-Some steps come before the tenant is known. They use four narrow `SECURITY DEFINER` functions:
+Some steps come before the tenant is known. They use five narrow `SECURITY DEFINER` functions:
 
 | Function | Returns |
 |---|---|
 | find a shop by its public key | tenant id and shop id |
 | claim due events | event id, tenant id, shop id and claim token |
+| list dead events that no worker has logged, each one once | event id, tenant id and shop id |
 | list shops that are due for reconciliation | tenant id and shop id |
 | list all shops, for key rotation | tenant id and shop id |
 

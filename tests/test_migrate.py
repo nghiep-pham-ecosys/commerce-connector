@@ -7,7 +7,7 @@ from pathlib import Path
 from psycopg import errors
 
 from commerce_connector import db
-from commerce_connector.migrate import MIGRATION_LOCK, MigrationError, load, migrate
+from commerce_connector.migrate import MIGRATION_LOCK, MIGRATIONS_DIR, MigrationError, load, migrate
 from support import ScratchDatabaseTest
 
 
@@ -125,6 +125,37 @@ class MigrateTest(ScratchDatabaseTest):
                 self.assertEqual(self.recorded(), ["0001_first.sql", "0002_second.sql"])
                 self.assertEqual(self.steps(), ["second"])
                 self.owner.execute("drop table hidden")
+
+    def test_rows_from_before_the_read_number_count_as_oldest(self) -> None:
+        # The real files. Release 0003 holds a row, then 0004 comes.
+        for file in sorted(MIGRATIONS_DIR.glob("000[123]_*.sql")):
+            self.write(file.name, file.read_text(encoding="utf-8"))
+        for name in ("0001_first.sql", "0002_second.sql"):
+            (self.folder / name).unlink()
+        migrate(self.owner, self.folder)
+        app = self.connect()
+        tenant = app.execute("select uuidv7()").fetchone()[0]
+        insert = """
+            insert into product
+                (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, fetched_at)
+            select tenant_id, id, %s, 'Blue mug', 'active', 'publish', now(), now() from shop
+        """
+        with db.tenant_transaction(app, tenant):
+            app.execute("insert into tenant (id, label) values (%s, 'acme')", (tenant,))
+            app.execute(
+                """
+                insert into shop (tenant_id, platform, base_url, shop_key)
+                values (%s, 'woocommerce', 'https://acme.example.com', 'key-acme')
+                """,
+                (tenant,),
+            )
+            app.execute(insert, ("P1",))
+        migrate(self.owner)
+        with db.tenant_transaction(app, tenant):
+            self.assertEqual(app.execute("select read_number from product").fetchall(), [(0,)])
+            self.assertEqual(app.execute("select nextval('read_number_seq')").fetchone(), (1,))
+        with self.assertRaises(errors.NotNullViolation), db.tenant_transaction(app, tenant):
+            app.execute(insert, ("P2",))
 
     def test_empty_folder_is_an_error(self) -> None:
         with tempfile.TemporaryDirectory() as empty, self.assertRaisesRegex(MigrationError, "no migration files"):

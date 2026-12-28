@@ -2,7 +2,8 @@
 
 Call `store` inside `db.tenant_transaction`. Two rules decide, for every table:
 
-  * A state wins if (source_updated_at, fetched_at) is higher than the stored pair.
+  * A state wins if (source_updated_at, read_number) is higher than the stored pair. A variant follows its
+    product; if another product holds it, the later read wins.
   * A row that is gone only comes back through a read that started later. An empty read has no source
     time, so the source time of a slow older read must not bring the row back.
 """
@@ -28,8 +29,8 @@ STOCK_LOCK = 7_301_003
 WINDOW_MARGIN_DAYS = 1
 
 IS_NEWER = """
-    (excluded.source_updated_at, excluded.fetched_at) > (stored.source_updated_at, stored.fetched_at)
-    and (stored.gone_at is null or excluded.fetched_at > stored.fetched_at)
+    (excluded.source_updated_at, excluded.read_number) > (stored.source_updated_at, stored.read_number)
+    and (stored.gone_at is null or excluded.read_number > stored.read_number)
 """
 
 
@@ -49,7 +50,8 @@ class Read:
     source_id: str
     source_location_id: str | None  # stock only: the location that the event named
     after_delete: bool  # the event said that the resource was deleted
-    fetched_at: datetime  # the clock of the database, before the read started
+    read_number: int  # from read_number_seq, taken and committed before the read started; decides the order
+    fetched_at: datetime  # the clock at that moment, for people and for the visible window; it can step back
 
 
 def store(
@@ -57,9 +59,8 @@ def store(
 ) -> str:
     """Write one state with its children and return what happened.
 
-    `others_reading` says if another event of the same resource is claimed. It must be asked in the same
-    transaction BEFORE this call: a worker that claims later also reads later than we did, and one that
-    has finished by then has left a row that we find.
+    `others_reading` says if a read of the same resource with a lower number is still open. It must be asked
+    in the same transaction BEFORE this call: a read that has finished by then has left a row that we find.
     """
     if state is None:
         return _store_empty(conn, read, others_reading, order_window_days)
@@ -78,6 +79,34 @@ def store(
     return APPLIED if state.complete else APPLIED_PARTLY
 
 
+def knows_change(conn: psycopg.Connection, read: Read, moment: datetime) -> bool:
+    """Does the copy already hold a live state of the source time `moment` or later?
+
+    Not for a delete event: a live row does not know about the delete, whatever its time.
+    """
+    if read.after_delete:
+        return False
+    table, where, key = _row_of(read)
+    return (
+        conn.execute(
+            f"""
+            select 1 from {table}
+            where tenant_id = %s and shop_id = %s and {where} and gone_at is null and source_updated_at >= %s
+            """,
+            (*key, moment),
+        ).fetchone()
+        is not None
+    )
+
+
+def _row_of(read: Read) -> tuple[str, str, tuple]:
+    """The row that an event names: the table, the condition and its values."""
+    key = (read.tenant_id, read.shop_id, read.source_id)
+    if read.resource is Resource.STOCK:
+        return "inventory_level", "source_item_id = %s and source_location_id = %s", (*key, read.source_location_id)
+    return ("shop_order" if read.resource is Resource.ORDER else "product"), "source_id = %s", key
+
+
 def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: datetime | None) -> bool:
     # One statement checks and writes. If two workers insert the same new order, the second one waits here
     # for the first and then compares with its row. The row stays locked while the lines are written.
@@ -85,13 +114,13 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
         f"""
         insert into shop_order as stored
             (tenant_id, shop_id, source_id, order_number, status, source_status, total, currency,
-             source_created_at, source_updated_at, fetched_at, gone_at)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+             source_created_at, source_updated_at, read_number, fetched_at, gone_at)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (tenant_id, shop_id, source_id) do update
         set order_number = excluded.order_number, status = excluded.status,
             source_status = excluded.source_status, total = excluded.total, currency = excluded.currency,
             source_created_at = excluded.source_created_at, source_updated_at = excluded.source_updated_at,
-            fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
+            read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
         where {IS_NEWER}
         returning id
         """,
@@ -106,6 +135,7 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
             order.currency,
             order.source_created_at,
             order.source_updated_at,
+            read.read_number,
             read.fetched_at,
             gone_at,
         ),
@@ -152,12 +182,13 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
     row = conn.execute(
         f"""
         insert into product as stored
-            (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, fetched_at, gone_at)
-        values (%s, %s, %s, %s, %s, %s, %s, %s, %s)
+            (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, read_number,
+             fetched_at, gone_at)
+        values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
         on conflict (tenant_id, shop_id, source_id) do update
         set title = excluded.title, status = excluded.status, source_status = excluded.source_status,
-            source_updated_at = excluded.source_updated_at, fetched_at = excluded.fetched_at,
-            gone_at = excluded.gone_at
+            source_updated_at = excluded.source_updated_at, read_number = excluded.read_number,
+            fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
         where {IS_NEWER}
         returning id
         """,
@@ -169,6 +200,7 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
             product.status,
             product.source_status,
             product.source_updated_at,
+            read.read_number,
             read.fetched_at,
             gone_at,
         ),
@@ -178,15 +210,18 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
     with conn.cursor() as cursor:
         cursor.executemany(
             """
-            insert into variant
+            insert into variant as stored
                 (tenant_id, shop_id, product_id, source_id, source_item_id, sku, price, currency,
-                 source_updated_at, fetched_at, gone_at)
-            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 source_updated_at, read_number, fetched_at, gone_at)
+            values (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             on conflict (tenant_id, shop_id, source_id) do update
             set product_id = excluded.product_id, source_item_id = excluded.source_item_id, sku = excluded.sku,
                 price = excluded.price, currency = excluded.currency,
-                source_updated_at = excluded.source_updated_at, fetched_at = excluded.fetched_at,
-                gone_at = excluded.gone_at
+                source_updated_at = excluded.source_updated_at, read_number = excluded.read_number,
+                fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
+            -- Our product has won already. A variant that another product holds needs a check of its own. The
+            -- source times of two products do not compare, so only the number of the read counts.
+            where stored.product_id = excluded.product_id or excluded.read_number > stored.read_number
             """,
             [
                 (
@@ -199,6 +234,7 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
                     variant.price,
                     variant.currency,
                     variant.source_updated_at,
+                    read.read_number,
                     read.fetched_at,
                     gone_at,
                 )
@@ -206,20 +242,32 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
                 for variant in sorted(product.variants, key=lambda variant: variant.source_id)
             ],
         )
+    listed = [variant.source_id for variant in product.variants]
+    if conn.execute(
+        """
+        select 1 from variant
+        where tenant_id = %s and shop_id = %s and source_id = any (%s::text[]) and product_id <> %s
+          and gone_at is not null
+        """,
+        (read.tenant_id, read.shop_id, listed, row[0]),
+    ).fetchone():
+        # A later read of another product found the variant gone. Either it was removed there, or it has just
+        # moved to us. No row can tell.
+        raise OverlapError
     if gone_at or product.complete:
         # The listed ones are written above. A product that is gone leaves no variant live, listed or not.
-        _mark_variants_gone(conn, read, row[0], [variant.source_id for variant in product.variants])
+        _mark_variants_gone(conn, read, row[0], listed)
     return True
 
 
 def _mark_variants_gone(conn: psycopg.Connection, read: Read, product_id: UUID, listed: list[str]) -> None:
     conn.execute(
         """
-        update variant set gone_at = %s, fetched_at = %s
+        update variant set gone_at = %s, fetched_at = %s, read_number = %s
         where tenant_id = %s and shop_id = %s and product_id = %s and gone_at is null
           and source_id <> all (%s::text[])
         """,
-        (read.fetched_at, read.fetched_at, read.tenant_id, read.shop_id, product_id, listed),
+        (read.fetched_at, read.fetched_at, read.read_number, read.tenant_id, read.shop_id, product_id, listed),
     )
 
 
@@ -235,14 +283,14 @@ def _store_stock(conn: psycopg.Connection, read: Read, stock: Stock, others_read
     stored = dict(
         conn.execute(
             """
-            select source_location_id, fetched_at from inventory_level
+            select source_location_id, read_number from inventory_level
             where tenant_id = %s and shop_id = %s and source_item_id = %s
             """,
             item,
         ).fetchall()
     )
     listed = [level.source_location_id for level in stock.levels]
-    if stored and set(listed) - set(stored) and max(stored.values()) > read.fetched_at:
+    if stored and set(listed) - set(stored) and max(stored.values()) > read.read_number:
         # A newer read did not store this location. Perhaps it is gone, and no row can tell.
         raise OverlapError
     if stock.complete and not listed and not stored and others_reading:
@@ -253,24 +301,32 @@ def _store_stock(conn: psycopg.Connection, read: Read, stock: Stock, others_read
         changed += conn.execute(
             f"""
             insert into inventory_level as stored
-                (tenant_id, shop_id, source_item_id, source_location_id, available, source_updated_at, fetched_at)
-            values (%s, %s, %s, %s, %s, %s, %s)
+                (tenant_id, shop_id, source_item_id, source_location_id, available, source_updated_at, read_number,
+                 fetched_at)
+            values (%s, %s, %s, %s, %s, %s, %s, %s)
             on conflict (tenant_id, shop_id, source_item_id, source_location_id) do update
             set available = excluded.available, source_updated_at = excluded.source_updated_at,
-                fetched_at = excluded.fetched_at, gone_at = null
+                read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = null
             where {IS_NEWER}
             """,
-            (*item, level.source_location_id, level.available, level.source_updated_at, read.fetched_at),
+            (
+                *item,
+                level.source_location_id,
+                level.available,
+                level.source_updated_at,
+                read.read_number,
+                read.fetched_at,
+            ),
         ).rowcount
     if stock.complete:
-        # Also a level that is gone already: its new fetched_at keeps slow older reads away.
+        # Also a level that is gone already: its new number keeps slow older reads away.
         changed += conn.execute(
             """
-            update inventory_level set gone_at = %s, fetched_at = %s
+            update inventory_level set gone_at = %s, fetched_at = %s, read_number = %s
             where tenant_id = %s and shop_id = %s and source_item_id = %s
-              and source_location_id <> all (%s::text[]) and fetched_at < %s
+              and source_location_id <> all (%s::text[]) and read_number < %s
             """,
-            (read.fetched_at, read.fetched_at, *item, listed, read.fetched_at),
+            (read.fetched_at, read.fetched_at, read.read_number, *item, listed, read.read_number),
         ).rowcount
     if not changed and (listed or stored):
         return OLDER
@@ -280,18 +336,14 @@ def _store_stock(conn: psycopg.Connection, read: Read, stock: Stock, others_read
 def _store_empty(conn: psycopg.Connection, read: Read, others_reading: bool, order_window_days: int | None) -> str:
     if not read.after_delete:
         return NOT_VISIBLE
-    key = [read.tenant_id, read.shop_id, read.source_id]
     if read.resource is Resource.STOCK:
-        # A delete event for stock names one location, so only that level is proven to be gone.
         _lock_stock(conn, read)
-        table, where = "inventory_level", "source_item_id = %s and source_location_id = %s"
-        key.append(read.source_location_id)
-    else:
-        table, where = ("shop_order" if read.resource is Resource.ORDER else "product"), "source_id = %s"
+    # A delete event for stock names one location, so only that level is proven to be gone.
+    table, where, key = _row_of(read)
     created = "source_created_at" if read.resource is Resource.ORDER else "null"
     row = conn.execute(
         f"""
-        select id, fetched_at, {created} from {table}
+        select id, read_number, {created} from {table}
         where tenant_id = %s and shop_id = %s and {where} for no key update
         """,
         key,
@@ -301,16 +353,16 @@ def _store_empty(conn: psycopg.Connection, read: Read, others_reading: bool, ord
         if others_reading:
             raise OverlapError
         return NOT_VISIBLE
-    row_id, fetched_at, created_at = row
+    row_id, read_number, created_at = row
     if created_at and order_window_days is not None:
         visible = timedelta(days=order_window_days - WINDOW_MARGIN_DAYS)
         if created_at < read.fetched_at - visible:
             return NOT_VISIBLE
-    if fetched_at >= read.fetched_at:
+    if read_number >= read.read_number:
         return OLDER
     conn.execute(
-        f"update {table} set gone_at = %s, fetched_at = %s where tenant_id = %s and id = %s",
-        (read.fetched_at, read.fetched_at, read.tenant_id, row_id),
+        f"update {table} set gone_at = %s, fetched_at = %s, read_number = %s where tenant_id = %s and id = %s",
+        (read.fetched_at, read.fetched_at, read.read_number, read.tenant_id, row_id),
     )
     if read.resource is Resource.PRODUCT:
         _mark_variants_gone(conn, read, row_id, [])

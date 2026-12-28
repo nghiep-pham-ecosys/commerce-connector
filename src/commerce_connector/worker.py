@@ -55,9 +55,10 @@ class Settings:
     read_timeout: float = 30  # for the whole read; the reader must keep it
     database_deadline: float = 10  # for each connection, from connecting to the commit
     connect_timeout: int = 5
-    max_attempts: int = 8
+    # Together they decide how long an outage of a shop may last: 5.7 h in the middle, 11.4 h at most.
+    max_attempts: int = 20
     backoff_base: float = 10
-    backoff_cap: float = 15 * 60
+    backoff_cap: float = 60 * 60
     throttle_cap: float = 60 * 60
     free_waits: int = 50  # so often a throttled event gets its try back
     poll: float = 1  # the pause when nothing is due, on average
@@ -126,6 +127,15 @@ def is_stale(claim: Claim, state: State | None) -> bool:
     return source_time is not None and source_time < claim.source_updated_at.replace(microsecond=0)
 
 
+def misses_location(claim: Claim, state: State | None) -> bool:
+    """A partial list of stock without the location of the event says nothing about the event."""
+    return (
+        isinstance(state, Stock)
+        and not state.complete
+        and claim.read.source_location_id not in [level.source_location_id for level in state.levels]
+    )
+
+
 class Worker:
     def __init__(self, reader: Reader, settings: Settings | None = None, dbname: str | None = None) -> None:
         self.reader = reader
@@ -189,6 +199,7 @@ class Worker:
     def claim(self) -> Claim | None:
         """Take one event. When this returns, the claim is committed and no connection is open."""
         with self._connect() as conn:
+            self._log_dead(conn)
             row = conn.execute(
                 "select event_id, tenant_id, shop_id, claim_token from claim_event(%s, %s)",
                 (timedelta(seconds=self.settings.lease), self.settings.max_attempts),
@@ -197,19 +208,26 @@ class Worker:
                 return None
             event_id, tenant_id, shop_id, token = row
             with db.tenant_transaction(conn, tenant_id):
-                # The clock is read here, before the platform is asked.
+                # The number and the clock are taken here, before the platform is asked. The number is stored
+                # with the event, so that other workers can see which reads are open.
                 event = conn.execute(
                     """
-                    select e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id, e.source_location_id,
-                           s.platform, clock_timestamp()
-                    from raw_event e join shop s on s.tenant_id = e.tenant_id and s.id = e.shop_id
-                    where e.id = %s
+                    update raw_event e set read_number = nextval('read_number_seq')
+                    from shop s
+                    where s.tenant_id = e.tenant_id and s.id = e.shop_id
+                      and e.tenant_id = %s and e.id = %s and e.status = 'claimed' and e.claim_token = %s
+                    returning e.topic, e.attempts, e.waits, e.source_updated_at, e.source_id,
+                              e.source_location_id, s.platform, e.read_number, clock_timestamp()
                     """,
-                    (event_id,),
+                    (tenant_id, event_id, token),
                 ).fetchone()
-        topic, attempts, waits, source_updated_at, source_id, location_id, platform, fetched_at = event
+        if event is None:
+            return None  # the lease ended before we could start
+        topic, attempts, waits, source_updated_at, source_id, location_id, platform, number, fetched_at = event
         resource, after_delete = parse_topic(topic)
-        read = model.Read(tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, fetched_at)
+        read = model.Read(
+            tenant_id, shop_id, platform, resource, source_id, location_id, after_delete, number, fetched_at
+        )
         return Claim(event_id, token, topic, attempts, waits, source_updated_at, read)
 
     def read(self, claim: Claim) -> State | None:
@@ -217,7 +235,9 @@ class Worker:
         if read.resource is None:
             # Stored by another version of the intake. It must not stop the worker.
             raise PermanentError
-        request = ReadRequest(read.tenant_id, read.shop_id, read.platform, read.resource, read.source_id)
+        request = ReadRequest(
+            read.tenant_id, read.shop_id, read.platform, read.resource, read.source_id, read.source_location_id
+        )
         started = time.monotonic()
         try:
             return self.reader.read(request, self.settings.read_timeout)
@@ -243,9 +263,16 @@ class Worker:
             else:
                 others = self._others_reading(conn, claim)
                 outcome = model.store(conn, read, state, others_reading=others, order_window_days=window)
-                # A stale state is still a real one, so it stays stored if it is newer than the copy. But the
-                # event is not done.
-                ending = self._retry(claim, "stale_read") if is_stale(claim, state) else Ending("done", outcome)
+                # What a stale or partial read says is still true, so it stays stored if it is newer than the
+                # copy. But the event is not done.
+                if misses_location(claim, state):
+                    ending = self._retry(claim, "partial_read")
+                elif is_stale(claim, state) and not model.knows_change(
+                    conn, read, claim.source_updated_at.replace(microsecond=0)
+                ):
+                    ending = self._retry(claim, "stale_read")
+                else:
+                    ending = Ending("done", outcome)
             self._let_go(conn, claim, ending)
         return ending
 
@@ -319,13 +346,32 @@ class Worker:
         ).fetchone()
 
     @staticmethod
+    def _log_dead(conn: psycopg.Connection) -> None:
+        """Events that the claim closed itself: their last worker never reported back."""
+        rows = conn.execute("select shop_id, count(*) from take_unlogged_dead() group by shop_id").fetchall()
+        for shop_id, count in rows:
+            logger.error("shop %s: %s events ran out of tries without a result, see dead_events", shop_id, count)
+
+    @staticmethod
     def _others_reading(conn: psycopg.Connection, claim: Claim) -> bool:
+        """Is a read of this resource open that started before ours? A later one cannot bring old news.
+
+        Another worker may hold a lower number that is not committed yet. Its event then shows no number, or
+        the lower one of an earlier try, so both count.
+        """
         rows = conn.execute(
             """
             select topic from raw_event
             where tenant_id = %s and shop_id = %s and source_id = %s and status = 'claimed' and id <> %s
+              and (read_number is null or read_number < %s)
             """,
-            (claim.read.tenant_id, claim.read.shop_id, claim.read.source_id, claim.event_id),
+            (
+                claim.read.tenant_id,
+                claim.read.shop_id,
+                claim.read.source_id,
+                claim.event_id,
+                claim.read.read_number,
+            ),
         ).fetchall()
         return any(parse_topic(topic)[0] is claim.read.resource for (topic,) in rows)
 
@@ -336,7 +382,7 @@ class Worker:
             """
             update raw_event
             set status = %s, outcome = %s, error_class = %s, lease_until = null, claim_token = null,
-                attempts = attempts - %s, waits = waits + %s,
+                attempts = attempts - %s, waits = waits + %s, dead_logged = %s,
                 next_attempt_at = clock_timestamp() + make_interval(secs => %s)
             where tenant_id = %s and id = %s and status = 'claimed' and claim_token = %s
             """,
@@ -346,6 +392,7 @@ class Worker:
                 ending.error_class,
                 int(ending.try_back),
                 int(ending.waited),
+                ending.status == "dead",
                 ending.delay,
                 claim.read.tenant_id,
                 claim.event_id,

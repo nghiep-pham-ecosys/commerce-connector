@@ -55,18 +55,21 @@ secret that was copied to another shop is refused, and personal data in a body r
 | F16 | Events come in the wrong order | An old state replaces a new one | The worker reads the current state; an older one is not applied | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`) |
 | F17 | The process stops between two steps | Half of a change is stored | One transaction for the change and the event; the lease ends and the event is claimed again | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`, `LeaseTest`) |
 | F18 | A slow worker loses its lease | Two workers apply one event | Every status change needs the current claim token; otherwise the model changes are rolled back too | [#4] | [tested](../tests/test_worker.py) (`LeaseTest`) |
-| F19 | One event always fails | It blocks the queue or is retried for ever | Limited tries, then the dead-letter list; replay by hand | [#4] | [tested](../tests/test_worker.py) (`FailureTest`, `ReplayTest`) |
+| F19 | One event always fails | It blocks the queue or is retried for ever | 20 tries over about 6 h (11.4 h at most), so an outage of about 3 h needs no person; then the dead-letter list; replay by hand | [#4] | [tested](../tests/test_worker.py) (`FailureTest`, `ReplayTest`) |
 | F20 | One shop sends very many events | Other shops wait | The shop served longest ago comes first; budgets are per shop | [#6] | planned |
-| F37 | An event kills the worker process | It is claimed again for ever | `attempts` goes up at claim time; the claim step moves it to the dead-letter list | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
+| F37 | An event kills the worker process | It is claimed again for ever | `attempts` goes up at claim time; the claim step moves it to the dead-letter list, and the next claim logs the count | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
 | F38 | A shop is paused while events wait | They use up their tries and go to the dead-letter list | The claim skips shops that are not active; a pause during a read gives the try back | [#4] | [tested](../tests/test_worker.py) (`FailureTest`) |
 | F39 | An order line, variant or stock location is removed | The old child row stays live | Parent and children are written as one set; an incomplete list removes nothing | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
 | F40 | A deleted order is restored | It stays marked as gone | A successful read of a live resource clears `gone_at` | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
-| F41 | The platform answers with an older state than the event had | The event is closed and the change is missed | The read counts as stale and is retried; dead as `stale_read` after the last try | [#4] | [tested](../tests/test_worker.py) (`StaleReadTest`) |
-| F49 | A resource is deleted before it is stored, while a slower read is still open | The slow read inserts the deleted order as live | No row can remember the empty read, so the event is retried while another one of the resource is claimed | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
+| F41 | The platform answers with an older state than the event had | The event is closed and the change is missed | The read counts as stale and is retried, unless the copy already holds the change; dead as `stale_read` after the last try. Without a source time to compare, only reconciliation repairs it (see "Not covered") | [#4] | [tested](../tests/test_worker.py) (`StaleReadTest`) |
+| F49 | A resource is deleted before it is stored, while a slower read is still open | The slow read inserts the deleted order as live | No row can remember the empty read, so the event is retried while an earlier read of the resource is open | [#4] | [tested](../tests/test_worker.py) (`GoneTest`) |
 | F50 | Two workers read one stock item at once | A removed location comes back | One lock per item; an older read that lists an unknown location is retried | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`, `ChildrenTest`) |
 | F51 | The platform throttles one event for ever | It goes round without a trace | A limited number of free waits, counted in the event; then each one uses up a try | [#4] | [tested](../tests/test_worker.py) (`FailureTest`) |
 | F52 | The database is away or silent while the worker runs | The worker stops or hangs | A client-side deadline per connection; the loop waits and asks again | [#4] | [tested](../tests/test_worker.py) (`LoopTest`) |
 | F53 | A worker freezes inside a transaction | Its locks block the order for every other worker | Postgres ends an idle transaction after the deadline | [#4] | [tested](../tests/test_worker.py) (`ProcessTest`) |
+| F54 | The clock of the database steps back | A later read counts as older; a deleted order stays live | Reads are ordered by a number from one sequence, not by the clock | [#4] | [tested](../tests/test_worker.py) (`NewerStateTest`) |
+| F55 | A variant moves to another product while an old read of the first one is open | The old read takes it back, and it is later marked as gone | Only a read with a higher number moves a variant; if no row can tell, the event is retried | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
+| F56 | A partial stock list does not contain the location of the event | The event is closed and the change is missed | The event is retried as `partial_read` | [#4] | [tested](../tests/test_worker.py) (`ChildrenTest`) |
 
 ### Issue #4, "Done when"
 
@@ -122,6 +125,10 @@ All tests are in [`tests/test_worker.py`](../tests/test_worker.py).
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.
 - **A very long chunk line** in a request without `Content-Length` costs the web server CPU time before the body limit
   applies. The proxy in front should send requests on with a `Content-Length`.
+- **A platform that lags behind its own events, without a source time to compare.** After a delete event, a read can
+  still show the order live. After a create event, a read can still be empty. Both events are closed (`applied` and
+  `not_visible`), because the answer looks like a normal one: a delete event of WooCommerce has no time, and an empty
+  read never has one. Only reconciliation ([#8]) repairs this.
 - **A reader that ignores its timeout** holds its worker process. The event is safe, because its lease ends and another
   process takes it, but the hanging process needs a restart. The worker logs a read that took too long once it ends.
 - **An outage of the database during a claim or an apply** can cost the event in hand one try.

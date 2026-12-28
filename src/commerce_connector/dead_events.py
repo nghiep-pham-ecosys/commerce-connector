@@ -49,7 +49,8 @@ def replay(
         return conn.execute(
             f"""
             update raw_event
-            set status = 'pending', attempts = 0, waits = 0, error_class = null, next_attempt_at = clock_timestamp()
+            set status = 'pending', attempts = 0, waits = 0, error_class = null, dead_logged = false,
+                next_attempt_at = clock_timestamp()
             where {SELECTED}
             """,
             {"tenant": tenant_id, "shop": shop_id, "error_class": error_class},

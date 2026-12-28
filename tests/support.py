@@ -115,8 +115,8 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
         return self.as_tenant(
             tenant_id,
             """
-            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id)
-            values (%s, %s, %s, 'order.updated', '1001') returning id
+            insert into raw_event (tenant_id, shop_id, delivery_key, topic, source_id, next_attempt_at)
+            values (%s, %s, %s, 'order.updated', '1001', now() - interval '1 minute') returning id
             """,
             (tenant_id, shop_id, delivery_key),
         )[0][0]
@@ -126,8 +126,9 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             tenant_id,
             """
             insert into product
-                (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, fetched_at)
-            values (%s, %s, %s, 'Blue mug', 'active', 'publish', now(), now()) returning id
+                (tenant_id, shop_id, source_id, title, status, source_status, source_updated_at, fetched_at,
+                 read_number)
+            values (%s, %s, %s, 'Blue mug', 'active', 'publish', now(), now(), nextval('read_number_seq')) returning id
             """,
             (tenant_id, shop_id, source_id),
         )[0][0]
@@ -138,8 +139,8 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             """
             insert into variant
                 (tenant_id, shop_id, product_id, source_id, source_item_id, price, currency,
-                 source_updated_at, fetched_at)
-            values (%s, %s, %s, %s, 'I1', 12.50, 'USD', now(), now()) returning id
+                 source_updated_at, fetched_at, read_number)
+            values (%s, %s, %s, %s, 'I1', 12.50, 'USD', now(), now(), nextval('read_number_seq')) returning id
             """,
             (tenant_id, shop_id, product_id, source_id),
         )[0][0]
@@ -150,8 +151,9 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             """
             insert into shop_order
                 (tenant_id, shop_id, source_id, order_number, status, source_status, total, currency,
-                 source_created_at, source_updated_at, fetched_at)
-            values (%s, %s, %s, '1001', 'paid', 'processing', 25, 'USD', now(), now(), now()) returning id
+                 source_created_at, source_updated_at, fetched_at, read_number)
+            values (%s, %s, %s, '1001', 'paid', 'processing', 25, 'USD', now(), now(), now(),
+                    nextval('read_number_seq')) returning id
             """,
             (tenant_id, shop_id, source_id),
         )[0][0]
@@ -172,8 +174,9 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             tenant_id,
             """
             insert into inventory_level
-                (tenant_id, shop_id, source_item_id, source_location_id, available, source_updated_at, fetched_at)
-            values (%s, %s, 'I1', 'default', 7, now(), now()) returning id
+                (tenant_id, shop_id, source_item_id, source_location_id, available, source_updated_at, fetched_at,
+                 read_number)
+            values (%s, %s, 'I1', 'default', 7, now(), now(), nextval('read_number_seq')) returning id
             """,
             (tenant_id, shop_id),
         )[0][0]
