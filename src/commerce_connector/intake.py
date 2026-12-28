@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import sys
 import traceback
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -19,20 +20,30 @@ from uuid import UUID, uuid4
 
 import psycopg
 import waitress
-from flask import Flask, Response, abort, request
+from flask import Flask, Response, abort, g, request
 from werkzeug.exceptions import HTTPException
 
 from commerce_connector import db
 from commerce_connector.credentials import webhook_secrets
-from commerce_connector.secret_box import Secret, SecretBox
+from commerce_connector.secret_box import Secret, SecretBox, SecretBoxError
 
 SHOPIFY_SECRET_VARIABLE = "CONNECTOR_SHOPIFY_CLIENT_SECRET"
 SHOPIFY_PREVIOUS_SECRET_VARIABLE = "CONNECTOR_SHOPIFY_CLIENT_SECRET_PREVIOUS"
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
 # Shopify waits 5 s for the whole request, so a slow database must become a 503 before that.
+# The deadline is for all database work of a request, from connecting to the commit.
+DATABASE_DEADLINE_SECONDS = 3
 CONNECT_TIMEOUT_SECONDS = 2
 STATEMENT_TIMEOUT_MS = 2000
+
+# A thread mostly waits for the database. With more threads, a few silent connections block nobody.
+THREADS = 16
+# A body is held in memory, so this also limits the memory: 200 x 5 MiB is about 1 GB at worst.
+CONNECTION_LIMIT = 200
+# A connection without traffic is closed after this time, so slow senders cannot hold all places for long.
+CHANNEL_TIMEOUT_SECONDS = 15
+CLEANUP_INTERVAL_SECONDS = 5
 
 # Header names: https://shopify.dev/docs/apps/build/webhooks/delivery-structure#headers
 # Topics and fields: https://shopify.dev/docs/api/webhooks/latest
@@ -59,6 +70,8 @@ WOOCOMMERCE_TOPICS = {
     "product.published",
 }
 NO_TIME = "none"
+# The form of every topic of both platforms. A topic is not signed, so nothing else is logged.
+TOPIC_IN_LOG = re.compile(r"[a-z_./]{1,64}")
 
 # These values come from outside and go into a query or an index, so their form and length are limited.
 SHOP_DOMAIN = re.compile(r"[a-z0-9][a-z0-9.-]{0,252}")
@@ -154,11 +167,11 @@ def _delivery_id(header: str) -> str:
     return value
 
 
-def _supported_topic(header: str, supported: set[str]) -> str | None:
+def _topic(header: str) -> str:
     topic = request.headers.get(header)
     if not topic:
         abort(400, f"The header {header} is missing.")
-    return topic if topic in supported else None
+    return topic
 
 
 def _find_shop(conn: psycopg.Connection, platform: str, key: str) -> tuple[UUID, UUID] | None:
@@ -190,9 +203,9 @@ def _store(conn: psycopg.Connection, tenant_id: UUID, shop_id: UUID, event: Even
     return _text("stored" if stored else "already stored")
 
 
-def _ignored(shop_id: UUID) -> Response:
-    # The topic comes from a header and is not signed, so it is not logged.
-    logger.warning("shop %s: a delivery with an unsupported topic was ignored", shop_id)
+def _ignored(shop_id: UUID, topic: str) -> Response:
+    shown = topic if TOPIC_IN_LOG.fullmatch(topic) else "(malformed)"
+    logger.warning("shop %s: a delivery with the unsupported topic %s was ignored", shop_id, shown)
     return _text("ignored: this topic is not supported")
 
 
@@ -209,7 +222,11 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
 
     def connect() -> psycopg.Connection:
         return db.connect(
-            db.APP_ROLE, dbname, connect_timeout=CONNECT_TIMEOUT_SECONDS, statement_timeout_ms=STATEMENT_TIMEOUT_MS
+            db.APP_ROLE,
+            dbname,
+            connect_timeout=CONNECT_TIMEOUT_SECONDS,
+            statement_timeout_ms=STATEMENT_TIMEOUT_MS,
+            deadline_seconds=DATABASE_DEADLINE_SECONDS,
         )
 
     @app.post("/webhooks/shopify")
@@ -220,6 +237,7 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
         body = request.get_data()
         if not signature_is_valid(body, request.headers.get("X-Shopify-Hmac-Sha256"), shopify_secrets):
             abort(401, "The signature is missing or wrong.")
+        g.signed_shop = "unknown"
         domain = request.headers.get("X-Shopify-Shop-Domain", "").lower()
         if not SHOP_DOMAIN.fullmatch(domain):
             abort(400, "The header X-Shopify-Shop-Domain is missing or malformed.")
@@ -227,9 +245,10 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
             found = _find_shop(conn, "shopify", domain)
             if not found:
                 abort(404, "This shop is not connected.")
-            topic = _supported_topic("X-Shopify-Topic", SHOPIFY_TOPICS)
-            if not topic:
-                return _ignored(found[1])
+            g.signed_shop = found[1]
+            topic = _topic("X-Shopify-Topic")
+            if topic not in SHOPIFY_TOPICS:
+                return _ignored(found[1], topic)
             event = shopify_event(topic, _delivery_id("X-Shopify-Webhook-Id"), body)
             return _store(conn, *found, event)
 
@@ -247,15 +266,23 @@ def create_app(shopify_secrets: Sequence[Secret], box: SecretBox, dbname: str | 
             valid = signature_is_valid(body, request.headers.get("X-WC-Webhook-Signature"), secrets)
             if not found or not valid:
                 abort(401, "The signature is missing or wrong.")
-            topic = _supported_topic("X-WC-Webhook-Topic", WOOCOMMERCE_TOPICS)
-            if not topic:
-                return _ignored(shop_id)
+            g.signed_shop = shop_id
+            topic = _topic("X-WC-Webhook-Topic")
+            if topic not in WOOCOMMERCE_TOPICS:
+                return _ignored(shop_id, topic)
             event = woocommerce_event(topic, _delivery_id("X-WC-Webhook-Delivery-ID"), body)
             return _store(conn, tenant_id, shop_id, event)
 
     @app.errorhandler(HTTPException)
     def refused(error: HTTPException) -> Response:
-        logger.info("request refused with %s", error.code)
+        if "signed_shop" in g:
+            # The platform itself sent this, so somebody has to look. After the signature check every
+            # description is a fixed text of this file, without a value from the request.
+            logger.warning(
+                "shop %s: a signed delivery was refused with %s: %s", g.signed_shop, error.code, error.description
+            )
+        else:
+            logger.info("request refused with %s", error.code)
         response = _text(error.description or error.name, error.code or 500)
         if error.code == 405:
             response.headers["Allow"] = "POST, OPTIONS"
@@ -284,6 +311,10 @@ def create_server(app: Flask, host: str = "127.0.0.1", port: int = 8080):
         app,
         host=host,
         port=port,
+        threads=THREADS,
+        connection_limit=CONNECTION_LIMIT,
+        channel_timeout=CHANNEL_TIMEOUT_SECONDS,
+        cleanup_interval=CLEANUP_INTERVAL_SECONDS,
         # Flask holds the exact limit. This one also stops a body without a Content-Length header while
         # it is still coming in. It counts the chunk headers too, so it is a little higher.
         max_request_body_size=MAX_BODY_BYTES + 64 * 1024,
@@ -293,20 +324,31 @@ def create_server(app: Flask, host: str = "127.0.0.1", port: int = 8080):
 
 
 def shopify_secrets_from_environment() -> list[Secret]:
-    values = [os.environ.get(name) for name in (SHOPIFY_SECRET_VARIABLE, SHOPIFY_PREVIOUS_SECRET_VARIABLE)]
+    names = (SHOPIFY_SECRET_VARIABLE, SHOPIFY_PREVIOUS_SECRET_VARIABLE)
+    values = [db.text_setting(name) for name in names]
+    for name, value in zip(names, values, strict=True):
+        if value != value.strip():
+            # Often a line end from copying. Every signature would be wrong, and nothing would say why.
+            raise db.SettingsError(f"{name} starts or ends with white space.")
     if values[1] and not values[0]:
-        raise RuntimeError(f"{SHOPIFY_PREVIOUS_SECRET_VARIABLE} is set, but {SHOPIFY_SECRET_VARIABLE} is not.")
+        raise db.SettingsError(f"{SHOPIFY_PREVIOUS_SECRET_VARIABLE} is set, but {SHOPIFY_SECRET_VARIABLE} is not.")
     return [Secret(value) for value in values if value]
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    host = os.environ.get("CONNECTOR_INTAKE_HOST", "127.0.0.1")
-    port = int(os.environ.get("CONNECTOR_INTAKE_PORT", "8080"))
-    secrets = shopify_secrets_from_environment()
+    try:
+        host = db.text_setting("CONNECTOR_INTAKE_HOST", "127.0.0.1")
+        port = db.port_setting("CONNECTOR_INTAKE_PORT", 8080)
+        secrets = shopify_secrets_from_environment()
+        box = SecretBox.from_environment()
+        # Read here only to find a mistake now and not in the first request.
+        db.host(), db.port(), db.database_name(), db.password(db.APP_ROLE)
+    except (db.SettingsError, SecretBoxError) as error:
+        sys.exit(f"The intake cannot start: {error}")
     if not secrets:
         logger.warning("%s is not set: Shopify deliveries get a 503", SHOPIFY_SECRET_VARIABLE)
-    server = create_server(create_app(secrets, SecretBox.from_environment()), host, port)
+    server = create_server(create_app(secrets, box), host, port)
     logger.info("listening on %s:%s", host, port)
     server.run()
 

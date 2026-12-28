@@ -72,6 +72,12 @@ class SecretBox:
             content = json.loads(self._fernet.decrypt(ciphertext))
         except InvalidToken:
             raise SecretBoxError("no key in the list decrypts this secret, or it was changed") from None
-        if (content["tenant_id"], content["shop_id"]) != (str(tenant_id), str(shop_id)):
+        except ValueError:
+            raise SecretBoxError("the decrypted content is not JSON") from None
+        try:
+            owner, secret = (content["tenant_id"], content["shop_id"]), Secret(content["secret"])
+        except (KeyError, TypeError, ValueError):
+            raise SecretBoxError("the decrypted content does not have the expected fields") from None
+        if owner != (str(tenant_id), str(shop_id)):
             raise SecretBoxError("this secret was encrypted for another shop")
-        return Secret(content["secret"])
+        return secret

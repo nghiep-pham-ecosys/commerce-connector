@@ -14,6 +14,7 @@ import http.client
 import logging
 import os
 import secrets
+import select
 import socket
 import subprocess
 import sys
@@ -99,7 +100,7 @@ class IntakeTest(MigratedDatabaseTest):
 
     # The real limits are short, so a busy test machine could turn them into a 503.
     # Only the test that measures the limits uses the real ones.
-    limits = {"CONNECT_TIMEOUT_SECONDS": 20, "STATEMENT_TIMEOUT_MS": 20_000}
+    limits = {"DATABASE_DEADLINE_SECONDS": 20, "CONNECT_TIMEOUT_SECONDS": 20, "STATEMENT_TIMEOUT_MS": 20_000}
 
     def setUp(self) -> None:
         super().setUp()
@@ -169,6 +170,9 @@ class IntakeTest(MigratedDatabaseTest):
             """,
         )
 
+    def warnings(self) -> list[str]:
+        return [line for line in self.log.lines if line.startswith("WARNING commerce_connector.intake")]
+
     def assert_nothing_stored(self) -> None:
         # As superuser, so that a row of any tenant is found.
         with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
@@ -215,7 +219,18 @@ class StoreTest(IntakeTest):
         self.assertEqual(self.shopify(Topic="customers/update"), 200)
         status, text = self.woocommerce_answer(Topic="customer.updated")
         self.assertEqual((status, text), (200, "ignored: this topic is not supported\n"))
+        for malformed in ("order.updated buyer@example.com", "x" * 65, "Order.Updated"):
+            self.assertEqual(self.woocommerce(Topic=malformed), 200)
+            self.assertNotIn(malformed, "\n".join(self.log.lines))
         self.assert_nothing_stored()
+        start, end = "WARNING commerce_connector.intake shop", "was ignored"
+        text = "a delivery with the unsupported topic"
+        self.assertEqual(
+            self.warnings(),
+            [f"{start} {self.acme_shopify}: {text} customers/update {end}"]
+            + [f"{start} {self.acme_woo}: {text} customer.updated {end}"]
+            + [f"{start} {self.acme_woo}: {text} (malformed) {end}"] * 3,
+        )
 
     def test_events_of_a_shop_that_is_not_active_are_stored_and_wait(self) -> None:
         for number, status in enumerate(("paused", "authorize_again"), start=1):
@@ -328,6 +343,18 @@ class ShopLookupTest(IntakeTest):
         self.assertEqual({row[0] for row in self.events(self.acme)}, {self.acme_woo, self.acme_shopify})
         self.assertEqual(self.events(self.example), [])
 
+    def test_stored_secret_that_cannot_be_used_looks_like_a_wrong_signature(self) -> None:
+        # Encrypted with the right key, but not in the form that this version writes.
+        with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
+            admin.execute("update shop_credential set ciphertext = %s", (self.box._fernet.encrypt(b"{}"),))
+        self.assertEqual(self.woocommerce(), 401)
+        self.assertIn(f"key id {self.box.key_id}", "\n".join(self.log.lines))
+
+    def test_row_names_the_key_that_encrypted_it(self) -> None:
+        # The rotation counts these ids before an old key is removed.
+        rows = self.as_tenant(self.acme, "select key_id from shop_credential")
+        self.assertEqual(rows, [(self.box.key_id,)])
+
     def test_ciphertext_copied_to_another_shop_is_refused(self) -> None:
         # With row level security in place only a superuser can copy between tenants.
         with db.connect(db.ADMIN_ROLE, dbname=self.dbname) as admin:
@@ -426,6 +453,29 @@ class MalformedRequestTest(IntakeTest):
                 self.assertEqual(self.woocommerce(body), 400)
         self.assert_nothing_stored()
 
+    def test_refused_signed_delivery_leaves_a_warning_with_the_reason(self) -> None:
+        # What WooCommerce signs when its own read of the order fails (get_endpoint_data does not check).
+        error = b'{"code":"woocommerce_rest_shop_order_invalid_id","message":"Invalid ID.","data":{"status":404}}'
+        self.assertEqual(self.woocommerce(error), 400)
+        self.assertEqual(self.shopify(b'{"id": "buyer@example.com"}'), 400)
+        self.assertEqual(self.shopify(Shop_Domain="two words"), 400)
+        self.assertEqual(self.shopify(Shop_Domain="unknown.example.com"), 404)
+        refused = "a signed delivery was refused with"
+        self.assertEqual(
+            [line.removeprefix("WARNING commerce_connector.intake ") for line in self.warnings()],
+            [
+                f"shop {self.acme_woo}: {refused} 400: The field id is missing or is not an id.",
+                f"shop {self.acme_shopify}: {refused} 400: The field id is missing or is not an id.",
+                f"shop unknown: {refused} 400: The header X-Shopify-Shop-Domain is missing or malformed.",
+                f"shop unknown: {refused} 404: This shop is not connected.",
+            ],
+        )
+
+    def test_unsigned_request_leaves_no_warning(self) -> None:
+        self.assertEqual(self.woocommerce(b"{}", Signature="wrong"), 401)
+        self.assertEqual(self.shopify(b"{}", Hmac_Sha256="wrong"), 401)
+        self.assertEqual(self.warnings(), [])
+
     def test_stock_event_needs_item_and_location(self) -> None:
         for body in (b'{"inventory_item_id": 1}', b'{"location_id": 1}', b'{"id": 1, "location_id": 1}'):
             with self.subTest(body=body):
@@ -457,7 +507,9 @@ class MalformedRequestTest(IntakeTest):
 
     def test_body_size_limit(self) -> None:
         fits = SHOPIFY_ORDER.ljust(intake.MAX_BODY_BYTES)
-        self.assertEqual(self.shopify(fits), 200)
+        with mock.patch("tempfile.TemporaryFile", side_effect=AssertionError) as file:
+            self.assertEqual(self.shopify(fits), 200)
+        file.assert_not_called()  # the body stays in memory and never reaches the disk
         self.assertEqual(self.shopify(fits + b" ", Webhook_Id="too-large"), 413)
         self.assertEqual(len(self.events()), 1)
 
@@ -500,6 +552,180 @@ class TimeLimitTest(IntakeTest):
             self.assertEqual(self.shopify(), 503)
             self.assertLess(time.monotonic() - started, 5, "Shopify waits 5 s for the whole request")
         self.assert_nothing_stored()
+
+
+class SilentDatabaseTest(IntakeTest):
+    """The connection to Postgres stays open, but nothing comes back any more.
+
+    The real limits apply while the database is silent. The requests after that use the limits of the
+    other tests, so that a busy machine cannot fail them.
+    """
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.proxy = SilentProxy()
+        self.addCleanup(self.proxy.close)
+        patch = mock.patch.dict(os.environ, {"CONNECTOR_DB_PORT": str(self.proxy.port)})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def assert_503_in_time(self, silent_from: str, send) -> None:
+        self.proxy.silent_from = silent_from
+        with mock.patch.multiple(intake, **TimeLimitTest.limits):
+            started = time.monotonic()
+            self.assertEqual(send(), 503)
+            seconds = time.monotonic() - started
+        self.assertLess(seconds, 4.5, "Shopify waits 5 s for the whole request")
+        print(f"\n  silent from {silent_from}: 503 after {seconds:.2f} s", file=sys.stderr)
+        self.proxy.silent_from = "never"
+
+    def test_silent_at_connect(self) -> None:
+        self.assert_503_in_time("connect", self.shopify)
+        self.assert_nothing_stored()
+
+    def test_silent_at_a_query(self) -> None:
+        self.assert_503_in_time("query", self.shopify)
+        self.assert_503_in_time("query", self.woocommerce)
+        self.assert_nothing_stored()
+
+    def test_silent_before_the_commit_arrives(self) -> None:
+        self.assert_503_in_time("commit", self.shopify)
+        self.assert_nothing_stored()
+        self.assertEqual(self.shopify(), 200)
+        self.assertEqual(len(self.events()), 1)
+
+    def test_silent_after_the_commit_arrived(self) -> None:
+        self.assert_503_in_time("answer to commit", self.woocommerce)
+        self.assertEqual(len(self.events()), 1, "the commit happened, only its answer is lost")
+        self.assertEqual(self.woocommerce_answer(), (200, "already stored\n"))
+        self.assertEqual(len(self.events()), 1)
+
+    def test_more_silent_requests_than_threads(self) -> None:
+        self.proxy.silent_from = "commit"
+        answers: list[int] = []
+        senders = intake.THREADS + 2
+        threads = [
+            threading.Thread(target=lambda number=number: answers.append(self.shopify(Webhook_Id=f"silent-{number}")))
+            for number in range(senders)
+        ]
+        with mock.patch.multiple(intake, **TimeLimitTest.limits):
+            for thread in threads:
+                thread.start()
+            deadline = time.monotonic() + 10
+            while self.proxy.silent < intake.THREADS and time.monotonic() < deadline:
+                time.sleep(0.01)
+        self.assertGreaterEqual(self.proxy.silent, intake.THREADS, "every thread of the server must be waiting")
+        self.assertEqual(answers, [], "they must all wait at the same time")
+        self.proxy.silent_from = "never"
+        started = time.monotonic()
+        self.assertEqual(self.shopify(), 200)
+        self.assertLess(time.monotonic() - started, 4.5, "Shopify waits 5 s for the whole request")
+        for thread in threads:
+            thread.join(timeout=10)
+        self.assertEqual(len(answers), senders)
+        self.assertEqual(answers.count(503), intake.THREADS)
+
+    def test_no_connection_and_no_thread_is_left(self) -> None:
+        before = threading.active_count()
+        self.assert_503_in_time("commit", self.shopify)
+        self.assertEqual(self.proxy.open_after(seconds=2), 0)
+        # The proxy uses one thread, which was there before.
+        self.assertEqual(threading.active_count(), before)
+
+
+class SilentProxy:
+    """A TCP proxy in front of Postgres that can stop to pass data on without closing a connection."""
+
+    # What the client sends when a case begins. Without TLS, SQL is readable on the wire.
+    MARKS = {"connect": b"", "query": b"find_shop", "commit": b"COMMIT", "answer to commit": b"COMMIT"}
+
+    def __init__(self) -> None:
+        self.target = (db.host(), db.port())
+        self.silent_from = "never"
+        self.silent = 0  # how many connections went silent so far
+        self.pairs: dict[socket.socket, socket.socket] = {}
+        self.clients: set[socket.socket] = set()
+        self.muted: set[socket.socket] = set()
+        self.wrote: set[socket.socket] = set()
+        self.listener = socket.create_server(("127.0.0.1", 0), backlog=100)
+        self.port = self.listener.getsockname()[1]
+        self.stopped = False
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self) -> None:
+        while not self.stopped:
+            for ready in select.select([self.listener, *self.pairs], [], [], 0.05)[0]:
+                if ready is self.listener:
+                    client, server = self.listener.accept()[0], socket.create_connection(self.target)
+                    self.pairs |= {client: server, server: client}
+                    self.clients.add(client)
+                elif ready in self.pairs:
+                    self.pass_on(ready)
+        for connection in (self.listener, *self.pairs):
+            connection.close()
+
+    def pass_on(self, source: socket.socket) -> None:
+        other = self.pairs[source]
+        try:
+            data = source.recv(65536)
+            if not data:
+                raise ConnectionError
+            client = source if source in self.clients else other
+            if source is client and client not in self.muted:
+                if b"insert into raw_event" in data:
+                    self.wrote.add(client)
+                mark = self.MARKS.get(self.silent_from)
+                # WooCommerce also commits after it has read the secrets. Only the commit of the event counts.
+                if mark is not None and mark in data and (mark != b"COMMIT" or client in self.wrote):
+                    self.muted.add(client)
+                    self.silent += 1
+                    if self.silent_from == "answer to commit":
+                        other.sendall(data)
+            if client not in self.muted:
+                other.sendall(data)
+        except OSError:
+            for connection in (source, other):
+                connection.close()
+                self.pairs.pop(connection, None)
+                self.clients.discard(connection)
+                self.muted.discard(connection)
+                self.wrote.discard(connection)
+
+    def open_after(self, seconds: float) -> int:
+        deadline = time.monotonic() + seconds
+        while self.pairs and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return len(self.pairs)
+
+    def close(self) -> None:
+        self.stopped = True
+        self.thread.join(timeout=5)
+
+
+class SlowSenderTest(IntakeTest):
+    HEAD = b"POST /webhooks/shopify HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nabc"
+
+    def slow_sender(self, port: int) -> socket.socket:
+        conn = socket.create_connection(("127.0.0.1", port), timeout=10)
+        self.addCleanup(conn.close)
+        conn.sendall(self.HEAD)
+        return conn
+
+    def test_many_slow_senders_do_not_block_a_delivery(self) -> None:
+        for _ in range(105):
+            self.slow_sender(self.port)
+        started = time.monotonic()
+        self.assertEqual(self.shopify(), 200)
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_sender_that_stops_is_disconnected(self) -> None:
+        with mock.patch.multiple(intake, CHANNEL_TIMEOUT_SECONDS=1, CLEANUP_INTERVAL_SECONDS=1):
+            port = self.start_server([Secret(self.app_secret)])
+        self.assertEqual(self.slow_sender(port).recv(1000), b"", "the server closes the connection")
+
+    def test_a_stopped_sender_is_gone_within_half_a_minute(self) -> None:
+        self.assertLessEqual(intake.CHANNEL_TIMEOUT_SECONDS + intake.CLEANUP_INTERVAL_SECONDS, 30)
 
 
 class DatabaseFailureTest(IntakeTest):
@@ -600,6 +826,11 @@ class PrivacyTest(IntakeTest):
             self.assertNotIn(value, stored)
 
 
+    def test_waitress_does_not_log_paths(self) -> None:
+        # At INFO it logs the path of a request whose sender went away. The root logger is at DEBUG here.
+        self.assertGreater(logging.getLogger("waitress").getEffectiveLevel(), logging.INFO)
+
+
 class StartCommandTest(IntakeTest):
     def test_command_serves_and_logs_no_secret(self) -> None:
         with socket.socket() as probe:
@@ -639,6 +870,32 @@ class StartCommandTest(IntakeTest):
 
     def test_settings_that_make_no_sense_are_refused(self) -> None:
         only_previous = {intake.SHOPIFY_SECRET_VARIABLE: "", intake.SHOPIFY_PREVIOUS_SECRET_VARIABLE: self.app_secret}
-        with mock.patch.dict(os.environ, only_previous), self.assertRaisesRegex(RuntimeError, "is not") as caught:
-            intake.shopify_secrets_from_environment()
-        self.assertNotIn(self.app_secret, str(caught.exception))
+        remote = {"CONNECTOR_DB_HOST": "db.example.com"}
+        undecodable = os.fsdecode(b"abc\xff")
+        cases = [
+            (only_previous, "SECRET is not"),
+            (remote | {"CONNECTOR_DB_APP_PASSWORD": ""}, "Set CONNECTOR_DB_APP_PASSWORD"),
+            (remote | {"CONNECTOR_DB_APP_PASSWORD": undecodable}, "CONNECTOR_DB_APP_PASSWORD holds bytes"),
+            ({intake.SHOPIFY_SECRET_VARIABLE: undecodable}, "CLIENT_SECRET holds bytes"),
+            ({KEYS_VARIABLE: ""}, f"Set {KEYS_VARIABLE}"),
+            ({KEYS_VARIABLE: undecodable}, "encryption key 1 is not"),
+        ]
+        for value in (" " + self.app_secret, self.app_secret + "\n", self.app_secret + "\t"):
+            cases.append(({intake.SHOPIFY_SECRET_VARIABLE: value}, "CLIENT_SECRET starts or ends with"))
+        for name in ("CONNECTOR_DB_PORT", "CONNECTOR_INTAKE_PORT"):
+            for value in ("http-secret-typo", "0", "65536", "80.5", "-1", " ", "9" * 5000, "\u0661"):
+                cases.append(({name: value}, f"{name} must be a port number"))
+        valid = {KEYS_VARIABLE: Fernet.generate_key().decode(), intake.SHOPIFY_SECRET_VARIABLE: self.app_secret}
+        for changes, message in cases:
+            with (
+                self.subTest(message=message, variables=[*changes]),
+                mock.patch.dict(os.environ, valid | changes),
+                mock.patch.object(intake, "create_server", side_effect=AssertionError("it started")),
+                self.assertRaises(SystemExit) as caught,
+            ):
+                intake.main()
+            text = str(caught.exception.code)
+            self.assertIn(message, text)
+            for value in changes.values():
+                if len(value.strip()) > 3 and value != "db.example.com":
+                    self.assertNotIn(value.strip(), text)

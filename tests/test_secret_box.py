@@ -80,6 +80,16 @@ class SecretBoxTest(unittest.TestCase):
         with self.assertRaises(SecretBoxError):
             box.decrypt(bytes(ciphertext), *self.shop)
 
+    def test_content_of_another_form_is_refused(self) -> None:
+        key = new_key()
+        tenant, shop = map(str, self.shop)
+        contents = [b"", b"\xff", b"{}", b"[]", b"null", b'"text"', json.dumps({"tenant_id": tenant}).encode()]
+        for value in (None, "", 5, []):
+            contents.append(json.dumps({"tenant_id": tenant, "shop_id": shop, "secret": value}).encode())
+        for content in contents:
+            with self.subTest(content=content), self.assertRaisesRegex(SecretBoxError, "decrypted content"):
+                SecretBox([key]).decrypt(Fernet(key.reveal()).encrypt(content), *self.shop)
+
     def test_key_list_from_the_environment(self) -> None:
         new, old = new_key(), new_key()
         with mock.patch.dict(os.environ, {KEYS_VARIABLE: f"{new.reveal()}, {old.reveal()}"}):
