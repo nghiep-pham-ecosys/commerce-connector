@@ -6,6 +6,10 @@ status: active  # active | paused | done
 visibility: public
 stack:
   - python 3.12
+  - postgres 18 (planned)
+  - psycopg 3 (planned)
+  - flask (planned)
+  - docker compose (planned)
   - github actions
   - just
   - mise

@@ -1,0 +1,233 @@
+# Common data model
+
+Status: **planned**. No table exists yet. Issue [#2] brings the first migrations. Platform links were checked on 2026-12-28.
+
+## Tables
+
+```mermaid
+erDiagram
+    TENANT ||--o{ SHOP : owns
+    SHOP ||--o{ SHOP_CREDENTIAL : uses
+    SHOP ||--o{ RAW_EVENT : receives
+    SHOP ||--o{ PRODUCT : sells
+    PRODUCT ||--|{ VARIANT : has
+    SHOP ||--o{ SHOP_ORDER : takes
+    SHOP_ORDER ||--o{ ORDER_LINE : contains
+    SHOP ||--o{ INVENTORY_LEVEL : stocks
+    VARIANT |o..o{ INVENTORY_LEVEL : "matched by source item id"
+    VARIANT |o..o{ ORDER_LINE : "matched by source variant id"
+    SHOP ||--o{ SYNC_CURSOR : tracks
+    SHOP ||--o| RATE_BUDGET : limits
+    SHOP ||--o{ RECONCILIATION_RUN : checks
+    RECONCILIATION_RUN ||--o{ RECONCILIATION_FINDING : reports
+
+    TENANT {
+        uuid id PK
+        text label
+    }
+    SHOP {
+        uuid id PK
+        uuid tenant_id FK
+        text platform "shopify or woocommerce"
+        text shop_key "unique per platform"
+        text currency
+        text status "active, paused or authorize again"
+    }
+    SHOP_CREDENTIAL {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text kind
+        bytea ciphertext
+        timestamptz expires_at
+    }
+    RAW_EVENT {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text delivery_key "unique per tenant and shop"
+        text topic
+        text source_id "resource to read"
+        text source_location_id "stock events only"
+        timestamptz source_updated_at "if the platform sent it"
+        timestamptz received_at
+        text status "pending, claimed, done or dead"
+        int attempts
+        timestamptz next_attempt_at
+        timestamptz lease_until
+        uuid claim_token
+        text error_class
+    }
+    PRODUCT {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text source_id
+        text title
+        text status
+        text source_status
+        timestamptz source_updated_at
+        timestamptz fetched_at
+        timestamptz gone_at
+    }
+    VARIANT {
+        uuid id PK
+        uuid tenant_id FK
+        uuid product_id FK
+        text source_id
+        text source_item_id "key for stock"
+        text sku
+        numeric price
+        text currency
+        timestamptz source_updated_at
+        timestamptz fetched_at
+        timestamptz gone_at
+    }
+    SHOP_ORDER {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text source_id
+        text order_number
+        text status
+        text source_status
+        numeric total
+        text currency
+        timestamptz source_created_at
+        timestamptz source_updated_at
+        timestamptz fetched_at
+        timestamptz gone_at
+    }
+    ORDER_LINE {
+        uuid id PK
+        uuid tenant_id FK
+        uuid order_id FK
+        text source_id
+        text source_variant_id
+        text sku
+        text title
+        numeric quantity
+        numeric unit_price
+        text currency
+        timestamptz source_updated_at "copied from the order"
+    }
+    INVENTORY_LEVEL {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text source_item_id
+        text source_location_id
+        numeric available "null means not tracked"
+        timestamptz source_updated_at
+        timestamptz fetched_at
+    }
+    SYNC_CURSOR {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text resource
+        timestamptz newest_source_time
+        timestamptz completed_at
+    }
+    RATE_BUDGET {
+        uuid shop_id PK
+        uuid tenant_id FK
+        numeric available
+        numeric maximum
+        numeric restore_per_second
+        timestamptz measured_at
+    }
+    RECONCILIATION_RUN {
+        uuid id PK
+        uuid tenant_id FK
+        uuid shop_id FK
+        text kind "changes or full"
+        timestamptz started_at
+        timestamptz finished_at
+        int compared
+        int repaired
+        int remaining
+        int not_visible
+    }
+    RECONCILIATION_FINDING {
+        uuid id PK
+        uuid tenant_id FK
+        uuid run_id FK
+        text resource
+        text source_id
+        text difference_class
+        text action
+    }
+```
+
+| Tables | Come with |
+|---|---|
+| tenant, shop, raw_event, product, variant, shop_order, order_line, inventory_level | [#2] |
+| shop_credential | [#3] for webhook secrets, [#5] for tokens |
+| rate_budget | [#6] |
+| sync_cursor, reconciliation_run, reconciliation_finding | [#8] |
+
+The table for orders is called `shop_order`, because `order` is a reserved word in SQL.
+
+## Rules for every table
+
+- **Tenant.** Every table except `tenant` has `tenant_id` and a forced row level policy. In `tenant` the policy
+  compares the table's own `id`. Foreign keys include `tenant_id`; the diagram leaves this out to stay readable.
+  See [ADR 0001](adr/0001-stack-and-tenancy.md#3-tenancy-one-schema-tenant_id-row-level-security).
+- **Source.** Shop data keeps the id and the time of the platform. The source id is unique within a tenant and a shop
+  (for a line: within its order). It is text, because Shopify and WooCommerce use different forms. A line takes its
+  source time from its order. If a platform gives no time for a row, the time of its parent is used.
+- **Two times.** `source_updated_at` is the platform's time. `fetched_at` is when our read started. Together they
+  decide which state is newer
+  ([ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
+- **UTC.** All times are `timestamptz`. The WooCommerce mapper reads the GMT fields.
+- **Money.** `numeric` with a currency next to it, `Decimal` in Python, never a float. WooCommerce sends money as
+  [text with two decimals](https://developer.woocommerce.com/docs/apis/rest-api/). The `dp` parameter changes that, so the
+  client must ask for enough decimals. Amounts are in the shop currency, and the connector does not round them.
+- **Status.** The common value comes from a short list. The platform's own value stays in `source_status`. A value that
+  is not on the list becomes `unknown` and is reported. It is not guessed.
+- **Gone.** A row that no longer exists at the source gets `gone_at`. It is not removed.
+
+## How the platforms map
+
+| Common | Shopify | WooCommerce |
+|---|---|---|
+| shop key | shop domain | long random key made by the connector |
+| product and variant | product with its variants | variable product with its variations; a simple product becomes one product with one variant |
+| stock | one level per inventory item and location | one quantity, stored under the location `default` |
+| order status | payment and fulfilment status, combined | one status |
+| removed resource | delete topic, then an empty read | delete topic, then an empty read |
+
+Order lines and stock levels have **no foreign key to a variant**. An order can arrive before its product, and a
+product can be deleted while its orders stay. They are matched by source id when both exist.
+
+Two questions stay open for the mappers ([#7]): which Shopify total equals the WooCommerce total after an edit or a
+refund, and how to show stock that a WooCommerce variation shares with its parent.
+
+## What is not stored
+
+| Left out | Reason |
+|---|---|
+| name, address, e-mail, phone | personal data; nothing here needs it |
+| customer id | points to a person and is not needed to compare orders |
+| order notes, custom line fields, metadata | free text can hold personal data |
+| IP address and browser details | personal data |
+| payment details | never needed |
+| the raw webhook body | can hold all of the above |
+
+Shopify treats orders as
+[protected customer data](https://shopify.dev/docs/apps/launch/protected-customer-data) even without these fields.
+Order data without names and contact details is its level 1. The connector plans to ask for level 1 only.
+
+A test looks for forbidden column names ([#2]). Another test sends a fixture with personal fields through the mappers
+and checks that none comes out ([#7]).
+
+Order numbers and product titles are stored. Shop owners write them, so they are not expected to name a customer, but
+the connector cannot prove it.
+
+[#2]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/2
+[#3]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3
+[#5]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5
+[#6]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6
+[#7]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7
+[#8]: https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8

@@ -7,6 +7,7 @@ A multi-tenant connector that keeps orders and stock in step between online shop
 - Sessions start at the workspace root. A session opened here still follows the root rules.
 - Public repo: no personal data, no employer, client or recruiter names, no contact details, no claude.ai links
   (spec §10.2). Tests use synthetic data only (Example Co, Acme).
+- Design: read `docs/adr/` (decisions), `docs/data-model.md` and `docs/failure-modes.md` before any code.
 
 ## Commands
 

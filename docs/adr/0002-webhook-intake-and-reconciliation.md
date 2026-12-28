@@ -1,0 +1,227 @@
+# ADR 0002: Webhook intake and reconciliation
+
+- **Status:** Accepted as a design. No code exists yet; every part is planned.
+- **Date:** 2026-12-28
+- **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
+- **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
+
+## Context
+
+What the platforms promise decides this design.
+
+| Fact | Shopify | WooCommerce |
+|---|---|---|
+| Is delivery guaranteed? | [No](https://shopify.dev/docs/apps/build/webhooks). Shopify advises reconciliation jobs | No such promise found |
+| Is a failed delivery sent again? | [8 times over 4 hours](https://shopify.dev/docs/apps/build/webhooks/troubleshoot) | No code found that does so in the [source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php) |
+| Is the order of events kept? | [No](https://shopify.dev/docs/apps/build/webhooks) | No statement found, so not assumed |
+| Time to answer | [5 s for the whole request](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries) | 60 s by default ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php)) |
+| What happens after repeated failures? | Subscriptions made through the API are [deleted; those in the app file are not](https://shopify.dev/docs/apps/build/webhooks/subscribe) | The webhook is [disabled](https://woocommerce.com/document/webhooks/) |
+| What is signed? | [The raw body](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries) | [The body](https://developer.woocommerce.com/docs/apis/rest-api/v3/webhooks/) |
+
+Three results follow:
+
+1. A connector that relies on webhooks alone loses changes and does not know it.
+2. Only the body is signed. The shop, topic and delivery id come in headers, so they are claims, not proof.
+3. Work inside the request risks the time limit.
+
+## Decision
+
+### 1. A webhook is a hint, not data
+
+The intake keeps only what is needed to find the resource: platform topic, resource id, source time if present, and
+location id for stock. The rest of the body is dropped before anything is stored. The worker then reads the current
+state from the platform.
+
+This gives:
+
+- **One mapper per platform.** Shopify webhook bodies
+  [have the shape of the older REST API](https://shopify.dev/docs/apps/build/webhooks/delivery-structure), even for an
+  app that uses GraphQL only. Using them as data would need a second Shopify mapper.
+- **No personal data in the queue.** An order body can hold names and addresses. They never reach a table.
+- **Less harm from a forged header.** A wrong shop name leads to a read with that shop's own token. It returns that
+  shop's own data or nothing.
+- **Order matters less.** A late event reads the state of now, not the state of then.
+
+The price is one API call per event. The cost budget of the shop limits it (section 5).
+
+### 2. Intake: verify, find, store, answer
+
+| Step | Shopify | WooCommerce |
+|---|---|---|
+| Address | one route for the app | one route per shop, with a long random key in the path |
+| Secret | the app's client secret | a secret per shop, stored encrypted |
+| Order of checks | signature, then shop from the header | shop from the path, then signature |
+| Signature | base64 of HMAC-SHA256, `X-Shopify-Hmac-Sha256` | base64 of HMAC-SHA256, `X-WC-Webhook-Signature` |
+
+- The signature is computed over the raw bytes and compared in constant time, before the body is parsed.
+- Two secrets are accepted during a rotation. Shopify may sign with the old one
+  [for up to 1 hour](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries).
+- A missing or wrong signature gives 401. An unknown WooCommerce key gives the same 401, so nobody can test keys.
+  A valid Shopify signature for an unknown shop gives 404. None of these stores anything.
+- The event is committed first, then the answer is 200. If the database is down, the answer is 503. Shopify sends the
+  event again; for WooCommerce, reconciliation finds the change.
+- Bodies are never logged. The size of a body is limited.
+- WooCommerce sends a ping without a signature when a webhook is created
+  ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php),
+  `deliver_ping`). It gets a 401 like any unsigned request. WooCommerce then
+  [shows an error on the edit screen](https://woocommerce.com/document/webhooks/) but does not count it as a failed
+  delivery. The setup guide must say so.
+
+**Duplicates.** One unique key: tenant, shop and delivery key. A shop has exactly one platform, so the shop also names
+the source. A repeated delivery gets a 200 and changes nothing.
+
+- Shopify: the delivery key is `X-Shopify-Webhook-Id`, which is
+  [the same for every retry](https://shopify.dev/docs/apps/build/webhooks/verify-deliveries). `X-Shopify-Event-Id` is
+  not used, because several deliveries can share it.
+- WooCommerce: the delivery id alone is **not safe**. The
+  [source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/class-wc-webhook.php)
+  (`get_new_delivery_id`) builds it from the webhook id and the current second. Two orders changed in the same second
+  can share one id. The delivery key is therefore the delivery id, the resource id and the modified time from the body.
+
+### 3. Worker: claim, read, apply
+
+1. **Claim.** A short transaction takes one due event with `FOR UPDATE SKIP LOCKED`, writes a lease and a random claim
+   token, and commits. The shop that was served longest ago comes first, so a busy shop cannot block the others.
+2. **Read.** The worker asks the platform for the resource. No database transaction is open during this call.
+3. **Apply.** One transaction closes the event and writes the common model. Closing works only if the claim token is
+   still the same. If the lease ran out and another worker took the event, the whole transaction is rolled back.
+
+If the process stops at any point, the lease ends and the event is claimed again.
+
+**Newer state only.** A row is replaced only if the new state is not older. The order is: source modified time, then
+the time when our read started. The second value decides when two edits share one second. It also helps when a change
+does not move the source time.
+
+**Deletes.** A resource is marked as gone only if the event was a delete **and** the platform returns nothing without
+an error. Any other empty answer is recorded as "not visible". Rows are never removed by an event.
+
+**Retries.** Timeouts, 5xx and network errors are retried with growing waits and random jitter. An event that must wait
+for the rate budget goes back to the queue and does not lose a try. After the last try it moves to the dead-letter
+list, which is a status in the same table, with an error class and no payload. It can be replayed.
+
+### 4. Reconciliation is the source of correctness
+
+Two comparisons run per shop. Only one run per shop is active at a time.
+
+| | Change read | Full comparison |
+|---|---|---|
+| Reads | everything modified since the last run, minus an overlap | id, source time, total and stock of everything visible |
+| Finds | lost or late webhooks | rows that the change read missed, deletes, stock drift |
+| Starting value | every 15 minutes, 10 minutes overlap | once a day |
+
+The numbers are starting values, not measured results. They are settings.
+
+- **Filters.** Shopify orders are filtered by
+  [`updated_at`](https://shopify.dev/docs/api/admin-graphql/latest/queries/orders), WooCommerce by
+  [`modified_after`](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php) with
+  `dates_are_gmt`, always in UTC.
+- **The cursor uses the platform's clock.** It is the newest source time on the first page, never our own time.
+  It is saved only when the run is complete.
+- **Newest first.** If an item changes while pages are read, the others move back. A row is then read twice, not
+  skipped. A delete can still cause a skip; the full comparison catches it.
+- **Long lists are split by time.** Shopify stops paging
+  [at 25,000 objects](https://shopify.dev/docs/api/usage/limits).
+- **Stock is always compared in full.** WooCommerce has
+  [no stock topic in its list](https://developer.woocommerce.com/docs/apis/rest-api/v3/webhooks/) and writes stock with
+  a [direct database update](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/data-stores/class-wc-product-data-store-cpt.php)
+  (`update_product_stock`). It is not confirmed that the product's modified time moves each time.
+
+Each difference gets one class:
+
+| Class | Meaning | Action |
+|---|---|---|
+| missing here | the shop has it, the copy does not | add it |
+| stale here | the shop's state is newer | replace it |
+| different at the same time | same source time, other total or stock | replace it and report it; this points to a bug or a silent change |
+| gone at source | inside the visible window, absent from the full list, and a read by id confirms it | mark as gone |
+| not visible | outside the window that the platform lets us read | keep it and count it separately |
+| newer here | the copy was updated after the page was read | no action |
+
+A repair uses the same mapper and the same "newer state only" rule as the worker. A second run directly after the first
+therefore changes nothing, unless the shop changed. The report holds counts and ids, no personal data.
+
+**The visible window.** By default Shopify shows only
+[orders created in the last 60 days](https://shopify.dev/docs/api/usage/access-scopes). Older ones need an extra scope.
+An older order that is absent is "not visible". It is not an error.
+
+### 5. Platform clients
+
+- **Shopify: GraphQL only, version `2026-10`, set in one place.** REST has been
+  [legacy since October 2024](https://shopify.dev/docs/api/admin-rest). A version is supported for at least 12 months;
+  `2026-10` is accessible [until 2027-10-16](https://shopify.dev/docs/api/usage/versioning). After that, Shopify
+  silently answers with another version. The client compares the `X-Shopify-API-Version` header of every answer and
+  raises an alert if it differs.
+- **Shopify cost budget.** The limit is a [bucket of points per app and store](https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits).
+  One row per shop in Postgres holds the estimate, so all processes share it. The client reserves the expected cost
+  before a call and corrects it from `extensions.cost` after it. Plan sizes are read from the answer, not written into
+  the code.
+- **A throttle is not a 429.** GraphQL answers
+  [HTTP 200 with the code `THROTTLED`](https://shopify.dev/docs/api/usage/response-codes). The client checks `errors`
+  in every answer before it uses the data.
+- **WooCommerce.** No API rate limit is documented on the pages read, and a host may set one. The client uses its own
+  low limit per shop and obeys 429 and `Retry-After`.
+- **Ask for less.** Shopify queries name no personal field. WooCommerce calls use
+  [`_fields`](https://developer.wordpress.org/rest-api/using-the-rest-api/global-parameters/) to limit the answer, and
+  the mapper drops every field that is not on its list.
+- **An error is never "no data".** An answer with an access error is a failure of the shop connection. It never marks
+  a row as gone.
+
+### 6. Check that webhooks still arrive
+
+| Platform | Check |
+|---|---|
+| WooCommerce | read the list of webhooks and compare status, topic and address |
+| Shopify, app file | the API [does not list these](https://shopify.dev/docs/api/admin-graphql/latest/queries/webhookSubscriptions), so use the signal below |
+| Both | if reconciliation finds changes and no event came for them over several runs, report "webhooks silent" |
+
+Shopify subscriptions are planned in the app file (`shopify.app.toml`), because they
+[are not deleted after failures](https://shopify.dev/docs/apps/build/webhooks/subscribe). The check only reports.
+A person repairs the subscription, because the connector has no write access.
+
+## Rejected options
+
+| Option | Why not |
+|---|---|
+| Use the webhook body as data | Needs a second Shopify mapper, puts personal data near the queue, and an old body can overwrite a new state |
+| Store the full body, encrypted | Useful for replay, but a read by id gives a better state without keeping personal data |
+| Do the work inside the request | A slow platform call breaks the 5 s limit, and WooCommerce does not send again |
+| Webhooks only | Lost events stay lost |
+| Polling only | Correct and simpler, but slow to notice a change; webhooks shorten the delay |
+| Google Pub/Sub or Amazon EventBridge for Shopify | Shopify offers both, but they are cloud services and do not help WooCommerce |
+| Shopify Events instead of classic webhooks | Fewer topics, and the official pages disagree on its status |
+| Shopify subscriptions through the API | They can be listed, but Shopify deletes them after repeated failures and creating them is a write call |
+| "Exactly once" delivery | Cannot be promised over HTTP; the plan is "at least once" with an apply step that is safe to repeat |
+| Our own clock for the cursor | Clock difference between two machines can skip changes |
+| Bulk queries for the full list | Good for large shops, but [they must be enabled, and again after 31 days without use](https://shopify.dev/docs/apps/build/apis/graphql-admin/bulk-operations/queries); out of scope for v0.1.0 |
+| `LISTEN` and `NOTIFY` to wake the worker | A short polling interval is enough; this can be added without a new design |
+
+## Not confirmed or contradictory
+
+These points were open on 2026-12-28. The design does not depend on one reading of them.
+
+| Point | State | How the design copes |
+|---|---|---|
+| When does WooCommerce disable a webhook? | **Contradictory.** The [developer page](https://developer.woocommerce.com/docs/apis/rest-api/v3/webhooks/) says 5 failures; the [merchant page](https://woocommerce.com/document/webhooks/) and the 11.4.1 source say the seventh failure in a row | reads the status, does not count failures |
+| Status of Shopify Events | **Contradictory** between the [versioning page](https://shopify.dev/docs/api/usage/versioning) and the [Events page](https://shopify.dev/docs/apps/build/events-webhooks) | not used |
+| Access to orders for a new custom app | **Contradictory.** A [changelog post](https://shopify.dev/changelog/posts/new-custom-apps-must-enable-access-to-protected-customer-data) says that apps created since 2026-12-10 must enable it; the [authentication overview](https://shopify.dev/docs/apps/build/authentication-authorization) still says it is automatic | treats an access error as a setup fault; #9 checks it |
+| Authorization code grant on an own development store before a distribution method is chosen | **Not confirmed** | tested against the fake server first |
+| WooCommerce behaviour | **Read in docs and source, not tested** on a running shop | the fake server copies the documented behaviour; a real shop may differ |
+| WooCommerce stock change and product modified time | **Not confirmed** | full stock comparison |
+
+## Consequences
+
+- The copy is correct as of the last complete reconciliation, not at every moment. A report always shows that time.
+- A lost webhook costs a delay of one change read, not a lost order.
+- The worker ([#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4)) comes before the real clients
+  ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6)). It gets a small "read by id" interface and
+  a fake behind it.
+- The connector is not usable for a shop that blocks API reads, even if its webhooks arrive.
+- A local WooCommerce shop does not send webhooks to a private address or an unusual port by default
+  ([WordPress reference](https://developer.wordpress.org/reference/functions/wp_http_validate_url/)). A local run must
+  plan for this.
+
+## Revisit when
+
+- a shop is so large that the daily full comparison uses too much of its budget;
+- Shopify Events covers all needed topics and the pages agree on its status;
+- the connector gets write access.
