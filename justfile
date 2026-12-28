@@ -31,6 +31,14 @@ worker:
 dead-events *arguments:
     uv run --locked python -m commerce_connector.dead_events {{ arguments }}
 
+# Connect a shop or authorise it again: `just connect --help`. Secrets are asked for, never arguments.
+connect *arguments:
+    uv run --locked python -m commerce_connector.connect {{ arguments }}
+
+# Encrypt all stored secrets with the first key of the list, then count what still uses another one
+rotate-keys *arguments:
+    uv run --locked python -m commerce_connector.rotate_keys {{ arguments }}
+
 # All tests (unittest, files tests/test_*.py). They need `just db-up` and use databases of their own.
 test:
     uv run --locked python -m unittest discover -v -s tests -p 'test_*.py'

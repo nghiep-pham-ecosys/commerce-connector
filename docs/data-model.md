@@ -1,9 +1,10 @@
 # Common data model
 
 Status: **partly built**. The eight tables of [#2]
-([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential` for webhook secrets
-([migration](../src/commerce_connector/migrations/0003_shop_credential.sql)) exist. The worker ([#4]) writes them. The
-other tables and all mappers are planned. Platform links were checked on 2026-12-28.
+([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential`
+([migration](../src/commerce_connector/migrations/0003_shop_credential.sql), kinds for tokens in
+[0005](../src/commerce_connector/migrations/0005_shop_tokens.sql)) exist. The worker ([#4]) and the token provider
+([#5]) write them. The other tables and all mappers are planned. Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -37,6 +38,8 @@ erDiagram
         text shop_key "found by intake, unique per platform"
         text currency "null until the first read"
         text status "active, paused or authorize again"
+        text access_grant "how a token is made; null until connected"
+        int authorization_number "goes up with each new authorization"
         int order_window_days "null means no limit"
         timestamptz last_claimed_at
     }
@@ -44,10 +47,10 @@ erDiagram
         uuid id PK
         uuid tenant_id FK
         uuid shop_id FK
-        text kind "webhook secret, current or previous; tokens later"
+        text kind "webhook secret, Shopify token or WooCommerce key"
         bytea ciphertext
         text key_id "which key encrypted it"
-        timestamptz expires_at
+        timestamptz expires_at "of the access token or the old webhook secret"
     }
     RAW_EVENT {
         uuid id PK
@@ -182,7 +185,7 @@ erDiagram
 | Tables | Come with |
 |---|---|
 | tenant, shop, raw_event, product, variant, shop_order, order_line, inventory_level | [#2] |
-| shop_credential | [#3] for webhook secrets, [#5] for tokens |
+| shop_credential | [#3] for webhook secrets, [#5] for tokens and keys |
 | rate_budget | [#6] |
 | sync_cursor, reconciliation_run, reconciliation_finding | [#8] |
 
@@ -213,6 +216,18 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   they are replaced together with their order. When a row counts as gone:
   [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply).
 
+## Credentials of a shop
+
+| `kind` | Inside the encrypted text |
+|---|---|
+| `webhook_secret`, `webhook_secret_previous` | one secret |
+| `shopify_token` | the access token and, for an authorization code, its refresh token |
+| `woocommerce_key` | the consumer key and the consumer secret |
+
+A shop has at most one row per kind. The encrypted text also holds the tenant and the shop. `access_grant` is
+`client_credentials`, `authorization_code` or `key_pair`. How they are used:
+[ADR 0001](adr/0001-stack-and-tenancy.md#4-tokens-one-provider-per-shop).
+
 ## What happened to an event
 
 `outcome` is set when an event is done ([#4]):
@@ -225,7 +240,7 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
 | `gone` | the resource was marked as gone |
 | `not_visible` | the read was empty and proves nothing; the row, if there is one, was kept |
 
-`error_class` says why an event waits for another try or is dead: `temporary`, `throttled`, `access`, `permanent`,
+`error_class` says why an event waits for another try or is dead: `temporary`, `throttled`, `access`, `setup`, `permanent`,
 `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unexpected:<class>`, or from the claim `lease_expired` and
 `out_of_tries`. `next_attempt_at` of a closed event is the time when the worker closed it.
 

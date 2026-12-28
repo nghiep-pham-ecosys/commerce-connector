@@ -24,11 +24,12 @@ from flask import Flask, Response, abort, g, request
 from werkzeug.exceptions import HTTPException
 
 from commerce_connector import db
-from commerce_connector.credentials import webhook_secrets
+from commerce_connector.credentials import (
+    SHOPIFY_SECRET_VARIABLE,
+    shopify_secrets_from_environment,
+    webhook_secrets,
+)
 from commerce_connector.secret_box import Secret, SecretBox, SecretBoxError
-
-SHOPIFY_SECRET_VARIABLE = "CONNECTOR_SHOPIFY_CLIENT_SECRET"
-SHOPIFY_PREVIOUS_SECRET_VARIABLE = "CONNECTOR_SHOPIFY_CLIENT_SECRET_PREVIOUS"
 
 MAX_BODY_BYTES = 5 * 1024 * 1024
 # Shopify waits 5 s for the whole request, so a slow database must become a 503 before that.
@@ -321,18 +322,6 @@ def create_server(app: Flask, host: str = "127.0.0.1", port: int = 8080):
         # A body above this size would go to a temporary file. Bodies must not reach the disk.
         inbuf_overflow=2 * MAX_BODY_BYTES,
     )
-
-
-def shopify_secrets_from_environment() -> list[Secret]:
-    names = (SHOPIFY_SECRET_VARIABLE, SHOPIFY_PREVIOUS_SECRET_VARIABLE)
-    values = [db.text_setting(name) for name in names]
-    for name, value in zip(names, values, strict=True):
-        if value != value.strip():
-            # Often a line end from copying. Every signature would be wrong, and nothing would say why.
-            raise db.SettingsError(f"{name} starts or ends with white space.")
-    if values[1] and not values[0]:
-        raise db.SettingsError(f"{SHOPIFY_PREVIOUS_SECRET_VARIABLE} is set, but {SHOPIFY_SECRET_VARIABLE} is not.")
-    return [Secret(value) for value in values if value]
 
 
 def main() -> None:

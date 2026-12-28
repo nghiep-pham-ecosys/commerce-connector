@@ -5,7 +5,8 @@
   [#3](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/3) built the intake process and
   the encryption of section 5, without the rotation job. Issue
   [#4](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/4) built the worker and
-  one more router function. Everything else is planned.
+  one more router function. Issue [#5](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/5) built the
+  token provider of section 4, the rotation job and the command that connects a shop. Everything else is planned.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform and tool page linked here
@@ -38,7 +39,7 @@ Python 3.12, synchronous code. The three processes share one package and one dat
 | Web framework | Flask, served by Waitress | Two webhook routes need the raw body and little else; Waitress [needs only the standard library](https://docs.pylonsproject.org/projects/waitress/en/stable/) |
 | Driver | psycopg 3, plain SQL | Transactions and tenant settings stay visible in the code |
 | Migrations | numbered SQL files and a small runner | Policies, roles and functions are SQL anyway |
-| HTTP client | httpx, synchronous | It has a [timeout by default](https://www.python-httpx.org/advanced/timeouts/) |
+| HTTP client | httpx, synchronous, on a network layer of our own | It has a [timeout by default](https://www.python-httpx.org/advanced/timeouts/). That one is per step, so our layer adds one deadline for the whole call (section 4) |
 | Encryption | `cryptography`, `MultiFernet` | Authenticated encryption with [key rotation](https://cryptography.io/en/latest/fernet/) |
 | Dependencies | uv with a lock file | Already used in the workspace |
 | Tests | `unittest`, a real Postgres, a local fake platform server | Row level security cannot be tested with a mock |
@@ -127,12 +128,19 @@ because each one retires the other's result. The provider takes a
 [transaction-level advisory lock](https://www.postgresql.org/docs/18/explicit-locking.html) on the shop id. Then it
 checks again if a new token is needed, asks for it and saves the result in the same transaction.
 
-- The lock covers the first request, a refresh and a new authorization. A lock on the credential row would miss the
-  first request, because that row does not exist yet.
+- The lock covers the first request, a refresh, a new authorization and the key rotation. A lock on the credential row
+  would miss the first request, because that row does not exist yet.
 - A `FOR UPDATE` lock on the `shop` row is not used. It would block the foreign key check of each new event, so the
   intake would wait for the platform.
-- The lock is held during one HTTP call. That is accepted: the call has a short timeout, only token callers of the
-  same shop wait, and a crash releases the lock.
+- The lock is held during one HTTP call, in an open transaction. That is accepted. The transaction has no row locked
+  during the call, so new events and the worker go on, and `VACUUM` is held back for some seconds at most. Only token
+  callers of the same shop wait. Whoever loses the lock has lost the connection too, and can save nothing.
+- **Worst case.** One call of the provider lasts at most 25 s, from the wait for the lock to the commit. The request
+  gets at most 10 s of that and ends 4 s before the deadline, so there is time to save the answer. A caller that
+  waits too long gets a temporary error and sends nothing. A crash frees the lock at once. If a process freezes,
+  Postgres ends its transaction 14 s after the last statement. These numbers are starting values.
+- If the platform is down, each waiting caller sends its own request when its turn comes, and stops at its own
+  deadline.
 
 Rules for the authorization code grant:
 
@@ -140,11 +148,53 @@ Rules for the authorization code grant:
   [documented default](https://shopify.dev/docs/apps/build/authentication-authorization/migrate-to-expiring-offline-access-tokens)
   is still a non-expiring one, but new apps must use expiring tokens.
 - After a lost answer, retry with the refresh token that is stored. It stays valid until the new one is used, a new
-  token is acquired, 30 days after its first use, or its own expiry, whichever comes first (same source).
+  token is acquired, 30 days after its first use, or its own expiry, whichever comes first
+  ([source](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#token-refresh)). The
+  same holds if the process stops between the answer and the commit. If no try succeeds in that time, the shop must be
+  authorised again.
 - A 401 with `invalid_grant` means "authorize again"
-  ([source](https://shopify.dev/docs/apps/build/authentication-authorization/authenticate-standalone-apps)). The shop
-  is paused and reported. It is not retried. Its events wait
+  ([source](https://shopify.dev/docs/apps/build/authentication-authorization/implement-token-exchange#refresh-an-expiring-offline-token)).
+  The shop gets the status `authorize_again` and is reported. It is not retried. Its events wait
   ([ADR 0002](0002-webhook-intake-and-reconciliation.md#3-worker-claim-read-apply)).
+- An authorization code works once. If the answer to it is lost, the shop must be authorised again, because the lost
+  pair has [retired the stored one](https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#offline-access-tokens).
+- A shop that sends no token request for 90 days, for example because it is paused, must be authorised again.
+
+**What the clients see.** `get` returns a valid credential. `replace` reports that one was refused, and gives another:
+the newer one if there is one, else the result of one token request. If that one is refused too, the shop becomes
+`authorize_again`. So a refused token never leads to a loop. A WooCommerce key does not expire; a refused one stops the
+shop at once.
+
+| Answer to a token request | Meaning |
+|---|---|
+| no complete answer, 5xx, or a 200 that cannot be read | temporary; nothing changes |
+| 429 | throttled; `Retry-After` counts if it is there |
+| refresh: 401 with `invalid_grant`; client credentials: a 4xx with [`app_not_installed` or `shop_not_permitted`](https://shopify.dev/docs/apps/build/authentication-authorization/client-credentials-grant) | the shop becomes `authorize_again` |
+| any other, for example 403 for a wrong client secret | `setup`: our own fault. It is tried again like a temporary error and never stops a shop, because it would stop all of them |
+
+**A new authorization** makes the shop active again. A shop that was paused by hand stays paused. It also raises
+`shop.authorization_number`. The worker needs that number to ignore a late refusal of the old token (ADR 0002,
+section 3).
+
+- The scopes are checked before a token is stored. If the merchant left one out, nothing is stored. After an
+  authorization code, the shop then becomes `authorize_again`, because its old pair is retired.
+- Without `read_all_orders`, the visible window of the shop is set to
+  [60 days](https://shopify.dev/docs/api/usage/access-scopes#orders-permissions). This is checked at each new token,
+  because the scope can go away later.
+
+**The callback has no HTTP route.** The command prints the authorization address. The person pastes the address that the
+browser lands on, and the command checks it: `state`, signature, shop name and code. The state lives only in that
+command. A route would need a public address, a place for the state and a page for the merchant. Nothing in v0.1.0 needs
+them, because it does not connect shops of other merchants.
+
+**Where a secret may go.** The name of a Shopify shop must match the
+[documented pattern](https://shopify.dev/docs/apps/build/authentication-authorization/authenticate-standalone-apps#validate-the-shop-domain)
+before each use, whatever the database holds. Requests use HTTPS with a checked certificate. They follow no redirect and
+read no proxy variable. The tests use the same client over real TLS, so there is no switch that turns this off.
+
+**One deadline per call.** The timeouts of httpx are for single steps: a server that sends one byte at a time could hold
+a call, and the lock, for ever. A small network layer below httpx gives every step only the time that is left, the name
+lookup and the TLS handshake included.
 
 **Limits outside the own organization.** A custom app
 [may serve one merchant only](https://www.shopify.com/legal/api-terms) (our reading, not legal advice). It also needs
@@ -163,6 +213,11 @@ review by Shopify. v0.1.0 does not go there.
   of all shops, sets the tenant for each one, takes the shop's token lock and encrypts its rows again. The lock stops
   the job from writing an old pair over a new one. The old key is removed only after a count per tenant shows that no
   row uses it.
+- The job also locks the rows of the shop, because a webhook secret can be stored without the token lock. Each shop is
+  one transaction, so the job can stop and start again at any point. A row that no key decrypts is reported and left as
+  it is, and the other shops go on. The count then stays above zero, so the old key stays too.
+- An access token and its refresh token are one encrypted text in one row. So a new pair is saved as a whole or not at
+  all.
 - The Shopify client secret belongs to the app, not to a shop. It stays in the environment and never enters the database.
 - A database dump alone does not reveal a token. A stolen machine with both the key and the database does.
 - A lost key means that every shop must connect again. No orders are lost.
