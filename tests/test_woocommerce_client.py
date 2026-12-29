@@ -752,7 +752,9 @@ class ListingTest(ClientTest):
             except StopIteration:
                 return self.ids(found), seen, hidden
             except errors as problem:
-                seen.append(str(problem))
+                # The text of a ThrottledError is empty, and the reason of any error may only be in the log.
+                wait = getattr(problem, "wait_seconds", None)
+                seen.append(f"{type(problem).__name__} {problem} wait={wait} log={self.log.getvalue()[-300:]!r}")
                 self.forget_pause()
                 continue
             found += page.records
