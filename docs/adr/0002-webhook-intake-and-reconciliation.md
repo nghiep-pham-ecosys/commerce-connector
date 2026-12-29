@@ -7,7 +7,8 @@
   ([#6](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/6),
   [#16](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/16)). The mappers of
   [#7](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/7) are built too, so the worker processes the
-  events of both platforms. Everything else is planned.
+  events of both platforms. The reconciliation of sections 4 and 6 is built too
+  ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)). All of it was tested with fake servers only.
 - **Date:** 2026-12-28
 - **Issue:** [#1](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/1)
 - **Links checked:** 2026-12-28, for every platform page linked here. WooCommerce source links point to release 11.4.1
@@ -296,6 +297,11 @@ Two comparisons run per shop. Only one run per shop is active at a time: the run
 [session-level advisory lock](https://www.postgresql.org/docs/18/explicit-locking.html) on the shop id, separate from
 the token lock. A crash releases it. An unfinished row in the run table does not block the next run.
 
+The lock and every write of a run use the same connection. So a run that lost its lock cannot write any more. Postgres
+closes a connection that shows nothing for 10 minutes (`idle_session_timeout`); a run that only waits shows itself every
+minute. So a frozen process keeps its lock for 10 minutes at most. No transaction is open while the run asks the
+platform or waits.
+
 | | Change read | Full comparison |
 |---|---|---|
 | Reads | everything modified since the last run, minus an overlap | id, source time, total and stock of everything visible |
@@ -311,15 +317,35 @@ The numbers are starting values, not measured results. They are settings.
 - **The cursor uses the platform's clock.** It is the newest source time on the first page, never our own time.
   It is saved only when the run is complete. An empty first page keeps the old cursor. WooCommerce lists come oldest
   first, so there it is the newest source time of the whole run.
-- **The first load has no cursor.** It reads slices of time, newest first, and saves its progress after each complete
-  slice. After a crash it goes on from there. The newest slice sets the cursor. WooCommerce products are the exception:
-  they are read as one whole list, because a filter by creation time leaves out drafts
+  It never goes back. A source time more than 1 hour ahead of our clock does not count, because after it the change read
+  would see nothing for years. If an object could not be repaired because of a temporary error, the cursor stays too.
+- **The first load has no cursor.** It reads slices of creation times, newest first: 7 days, then each slice as long as
+  all before it together. It saves its progress after each complete slice, and after a crash it goes on from there. The
+  cursor is the newest source time on the first page that shows an object. If every slice so far was empty, the load
+  starts again, because nothing else would find an object that was created since. A change read follows in the same run.
+  WooCommerce products are the exception: they are one whole list, because the creation time of a draft moves with each
+  save. If that load stops, the next one reads the list again, but only what is not stored yet costs a read by id. The
+  first load reports only how many objects it stored. The full comparison waits until it is complete.
+  Shopify stock is not part of the first load. The first full comparison brings it and reports each item as "missing
+  here".
+- **Newest first (Shopify).** An object that changes while pages are read
+  [moves in front of the cursor and is not received](https://shopify.dev/docs/api/usage/pagination-graphql#read-every-node-in-a-list).
+  It is skipped, not read twice. Its new source time is later than every time on the first page, so the next change
+  read starts before it and brings it. This is why the cursor must not come from a later moment than the first page.
+  For WooCommerce the order is **oldest first**, with an overlap that shows a skip
   ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
-- **Newest first.** If an item changes while pages are read, the others move back. A row is then read twice, not
-  skipped. A delete can still cause a skip; the full comparison catches it. For WooCommerce the order is **oldest
-  first**, with an overlap that shows a skip ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
-- **Long lists are split by time.** Shopify stops paging
-  [at 25,000 objects](https://shopify.dev/docs/api/usage/limits).
+- **Long lists are split by time**, because a client reads at most 25,000 objects in one go
+  ([Shopify's limit](https://shopify.dev/docs/api/usage/limits), and our own for WooCommerce). `lists.py` does it, for
+  the first load, the change read and the full comparison alike:
+  - Shopify orders and products: all down to the last one received were read, so the next list ends there (plus 1 s).
+  - Shopify stock: the list has no sort key. It is cut at the middle creation time of what was received, and both parts
+    are read from the start.
+  - WooCommerce: the first page says how long the list is. If it is too long, the span is halved, the older half first.
+    For products the span is the **local** creation time, which drafts have too
+    ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
+  - If 25,000 objects share the same second, the run ends with the error `permanent`.
+- **After an error.** The run waits after `throttled` and after a temporary error, then asks for the same page again,
+  with a new read number. Waits for one request may take 10 minutes together. After 5 temporary errors in a row it ends.
 - **Stock is always compared in full.** WooCommerce has
   [no stock topic in its list](https://developer.woocommerce.com/docs/apis/rest-api/v3/webhooks/) and writes stock with
   a [direct database update](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/data-stores/class-wc-product-data-store-cpt.php)
@@ -337,8 +363,24 @@ Each difference gets one class:
 | newer here | our source time is newer, and our `read_number` is higher than the number of the page read | no action |
 | time went back | our source time is newer, but our `read_number` is lower than the number of the page read, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
 
-A repair uses the same mapper and the same "newer state only" rule as the worker. A second run directly after the first
-therefore changes nothing, unless the shop changed. The report holds counts and ids, no personal data.
+A row is compared with the copy first, and only a difference leads to a read by id and a write. So a second run directly
+after the first changes nothing, unless the shop changed. A repair uses the same mapper and the same "newer state only"
+rule as the worker. The one exception is "time went back". The report holds counts and ids, no personal data.
+
+Some lists do not show enough. These objects are read by id in each full comparison: WooCommerce products with
+variations, and Shopify stock items with more than 10 locations.
+
+**Absent rows.** A list never proves that an object is gone. WooCommerce leaves out some statuses, and a row can move
+while pages are read. So the full comparison asks for each absent id by its id. It asks only for rows whose
+`read_number` is lower than the start of the list. If a page was `hidden` (the shop counts more objects than it shows),
+the run reports `list_not_whole` and still asks for the absent ids: an object that the shop counts but cannot load
+answers with an error, not with "does not exist" (the exceptions are in
+[ADR 0004](0004-woocommerce-client.md#known-limits)).
+
+**A delete during a repair.** The worker can read a delete after the read of the run and before its write. If nothing is
+stored yet, no row remembers the empty read, and the repair would bring the object back. So after each write the run
+looks for a delete event with a higher read number for this id or one of its variations. If there is one, it reads
+again. The worker commits its number before it reads, so the run cannot miss it.
 
 **The visible window.** By default Shopify shows only
 [orders created in the last 60 days](https://shopify.dev/docs/api/usage/access-scopes). Older ones need an extra scope.
@@ -348,7 +390,10 @@ they can leave it during a run.
 
 **Safety stop.** A wrong or restored shop address can make every row look gone. If one full comparison would mark more
 than 10 rows and more than 10% of a resource as gone, it marks none, reports it and waits for a person. Both numbers
-are starting values.
+are starting values. The person can start one full comparison with `--accept-gone`.
+
+**The schedule.** The function `shops_due` lists the shops whose last complete run is old enough. A run that failed is
+tried again after 5 minutes (full: 1 hour), a run without an end at once. Change reads go before full comparisons.
 
 ### 5. Platform clients
 
@@ -385,9 +430,9 @@ are starting values.
 
 | Platform | Check |
 |---|---|
-| WooCommerce | read the list of webhooks and compare status, topic and address |
+| WooCommerce | read the list of webhooks in each change read. Each of the eight topics (`created`, `updated`, `deleted`, `restored` for `order` and `product`) needs one active webhook with HTTPS and the path of this shop. The host is not compared, because the connector does not know its public name |
 | Shopify, app file | the API [does not list these](https://shopify.dev/docs/api/admin-graphql/latest/queries/webhookSubscriptions), so use the signal below |
-| Both | if reconciliation finds changes and no event came for them over several runs, report "webhooks silent" |
+| Both | if three change reads within 7 days found changes without an event, and no event of that kind (order or product) came since the first of them, report "webhooks silent" |
 
 Shopify subscriptions are planned in the app file (`shopify.app.toml`), because they
 [are not deleted after failures](https://shopify.dev/docs/apps/build/webhooks/subscribe). The check only reports.

@@ -175,17 +175,38 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
 
 | Id | Failure | What goes wrong | Planned handling | Test comes with | Status |
 |---|---|---|---|---|---|
-| F27 | A webhook never arrives | A change is missing and nobody knows | The change read finds and repairs it | [#8] | planned |
-| F28 | A change happens while pages are read | A row is skipped | Newest first (WooCommerce: oldest first), overlap, and the daily full comparison | [#8] | planned |
-| F29 | A run stops half way | The next run starts too late | The cursor is saved only after a complete run | [#8] | planned |
-| F30 | An order is older than the visible window | It is reported as lost | Class "not visible", counted separately | [#8] | planned |
-| F31 | Stock changes without an event or a new modified time | Stock is wrong | Stock is compared in full | [#8] | planned |
-| F32 | The platform removes or disables a webhook | Only the slow path is left and nobody notices | The webhook list where the API shows it, and the "webhooks silent" signal | [#8] | planned |
-| F43 | Two runs for one shop start at once | Double work and wrong counts | One advisory lock per shop; the second run does not start | [#8] | planned |
-| F44 | The source times go back, for example after a restore | Every repair is refused and the difference stays | Class "time went back": the row is replaced and reported | [#8] | planned |
-| F45 | The shop address is wrong or leads to a restored site | Every row looks gone | Safety stop: too many missing rows are reported, not marked | [#8] | planned |
-| F46 | The first load stops half way | It starts again from zero | Progress is saved after each slice of time | [#8] | planned |
+| F27 | A webhook never arrives | A change is missing and nobody knows | The change read finds and repairs it | [#8] | [tested](../tests/test_reconcile.py) (`LostWebhookTest`) |
+| F28 | A change happens while pages are read | A row is skipped | The cursor never passes the first page (Shopify) or the last row read (WooCommerce), so the next change read brings the row; overlap; the daily full comparison | [#8] | [tested](../tests/test_reconcile.py) (`CursorTest`, `FirstLoadTest`) |
+| F29 | A run stops half way | The next run starts too late | The cursor is saved only after a complete list without an open repair | [#8] | [tested](../tests/test_reconcile.py) (`CursorTest`) |
+| F30 | An order is older than the visible window | It is reported as lost | Class "not visible", counted separately | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
+| F31 | Stock changes without an event or a new modified time | Stock is wrong | Stock is compared in full | [#8] | [tested](../tests/test_reconcile.py) (`StockAndProductTest`) |
+| F32 | The platform removes or disables a webhook | Only the slow path is left and nobody notices | The webhook list where the API shows it, and the "webhooks silent" signal | [#8] | [tested](../tests/test_reconcile.py) (`WebhookCheckTest`) |
+| F43 | Two runs for one shop start at once | Double work and wrong counts | One advisory lock per shop; the second run does not start, and a run that lost its lock cannot write | [#8] | [tested](../tests/test_reconcile.py) (`LockTest`) |
+| F44 | The source times go back, for example after a restore | Every repair is refused and the difference stays | Class "time went back": a second read confirms it, then the row is replaced and reported | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
+| F45 | The shop address is wrong or leads to a restored site | Every row looks gone | Safety stop: too many missing rows are reported, not marked | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
+| F46 | The first load stops half way | It starts again from zero | Progress is saved after each slice of time | [#8] | [tested](../tests/test_reconcile.py) (`FirstLoadTest`) |
+| F82 | A shop has more objects than one list can show | The list ends early, or the run never ends | The list is split by time | [#8] | [tested](../tests/test_reconcile.py) (`LongListTest`) |
+| F83 | An object is deleted while a repair writes it | It comes back as live | After the write, the run looks for a later delete event and reads again | [#8] | [tested](../tests/test_reconcile.py) (`DeleteEventTest`) |
+| F84 | One object cannot be read | The whole run fails each time | It is reported as `unreadable`, and the run goes on | [#8] | [tested](../tests/test_reconcile.py) (`CursorTest`) |
 | F33 | The fake server behaves unlike a real shop | Tests pass and the real run fails | A final run against real development stores; differences are written down | [#9] | planned |
+
+### Issue #8, "Done when"
+
+All in [test_reconcile.py](../tests/test_reconcile.py), except the last one.
+
+| Line | Test |
+|---|---|
+| One webhook in ten is dropped, and the job ends with zero differences | `test_one_webhook_in_ten_is_lost_woocommerce`, `test_one_webhook_in_ten_is_lost_shopify` |
+| Orders outside the window are "not visible" | `test_orders_outside_the_window_are_not_visible` |
+| A second run changes nothing | `test_second_run_changes_nothing` |
+| A removed or disabled webhook is reported; silence is reported | `test_removed_or_disabled_webhook_is_reported`, `test_changes_without_any_event_over_several_runs` |
+| Two runs never overlap, and a crash blocks nothing | `test_two_runs_of_one_shop_never_overlap`, `test_killed_run_does_not_block_the_next_one`, `test_run_that_lost_its_lock_writes_nothing` |
+| Source times that went back are repaired and reported | `test_source_times_that_went_back` |
+| Too many rows look gone: none is marked | `test_too_many_rows_that_look_gone`, `test_limits_of_the_safety_stop` |
+| An absent order in the last day of the window is not marked | `test_orders_outside_the_window_are_not_visible` |
+| A first load goes on from the last complete slice | `test_load_that_stops_goes_on_from_the_last_complete_slice`, `test_process_that_is_killed_during_the_load` |
+| An empty first page keeps the cursor | `test_empty_first_page_keeps_the_cursor` |
+| The function that lists the shops | `ShopsDueTest`, and the checks of every router function in [test_router_functions.py](../tests/test_router_functions.py) |
 
 ## Not covered
 
@@ -208,10 +229,16 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
   dead-letter list. The log names the status.
 - **An edit that removes something from a Shopify order.** Shopify does not say if its total still counts the removed
   units ([data model](data-model.md#which-total)). The parts are stored, and [#9] checks it on a real store.
-- **A stock change in WooCommerce.** No event leads to a read of the stock. Only the full comparison ([#8]) stores it.
+- **A stock change in WooCommerce.** No event leads to a read of the stock. Only the full comparison stores it, once a
+  day.
 - **A WooCommerce product that is deleted without the trash and has no stored variation**, for example a simple product,
   sends no event. The same holds if the product still existed when the event of its last variation was handled. The
-  product stays live until the full comparison ([#8]).
+  product stays live until the full comparison of the day.
+- **An order that is deleted after it left the visible window** stays in the copy as it was. The platform does not say
+  that it is gone.
+- **Many real deletes at once** (more than 10 rows and 10%) wait for a person, who starts `--accept-gone`.
+- **Webhooks that go to a wrong host.** The check of the WooCommerce webhooks compares the path only. "Webhooks silent"
+  shows it after three change reads with changes. Lost stock events of Shopify are not part of that signal.
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.
 - **`Expect: 100-continue` with an empty body** gets no final answer from the web server. The connection is closed
   after the 15 s without traffic. A webhook always has a body, so no delivery is lost.
@@ -220,11 +247,11 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
 - **A platform that lags behind its own events, without a source time to compare.** After a delete event, a read can
   still show the order live. After a create event, a read can still be empty. Both events are closed (`applied` and
   `not_visible`), because the answer looks like a normal one: a delete event of WooCommerce has no time, and an empty
-  read never has one. Only reconciliation ([#8]) repairs this.
+  read never has one. Only reconciliation repairs this.
 - **A reader that ignores its timeout** holds its worker process. The event is safe, because its lease ends and another
   process takes it, but the hanging process needs a restart. The worker logs a read that took too long once it ends.
 - **An outage of the database during a claim or an apply** can cost the event in hand one try.
-- **Stock levels of a deleted product** stay live until their own event or the full comparison ([#8]).
+- **Stock levels of a deleted product** stay live until their own event or the full comparison.
 - **Loss of the database.** The model can be read again from the shops, but only as far back as the platform allows.
   Older orders would be lost, so a real deployment needs backups.
 - **Retention of old events, removal of a shop's data after an uninstall and the Shopify privacy topics** are out of

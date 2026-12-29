@@ -7,8 +7,8 @@ Status: **active** · Area: `lab` · Part of the [`nghiep-pham-ecosys`](https://
 > **Early stage.** Built and tested: the Postgres schema with row level security per tenant, the migration runner, the
 > functions that find a shop and claim an event, the webhook intake, the worker that applies events, the token provider,
 > the command that connects a shop, the Shopify client with a cost budget per shop, the WooCommerce client with a shared
-> pace per shop, and the mappers of both platforms. The worker processes the events of both. All were tested with
-> synthetic data and fake servers only, not with a real shop. Everything else below is planned.
+> pace per shop, the mappers of both platforms, and the reconciliation job that compares each shop with its copy. All
+> were tested with synthetic data and fake servers only, not with a real shop.
 > The [open issues](https://github.com/nghiep-pham-ecosys/commerce-connector/issues) are the work list.
 
 Planned to work with Shopify and WooCommerce. This project is not affiliated with, endorsed by or sponsored by
@@ -19,7 +19,7 @@ Shopify or WooCommerce. The names are used only to say which platforms the conne
 A shop platform can tell you about a change with a webhook. That message can come twice, late, in the wrong order or
 never. A copy of the orders that trusts webhooks alone becomes wrong, and nothing shows it.
 
-The planned answer: treat a webhook as a hint, read the real state from the platform, and compare both sides on a
+The answer: treat a webhook as a hint, read the real state from the platform, and compare both sides on a
 schedule. The comparison (reconciliation) is what makes the copy correct. Webhooks only make it fast.
 
 ## What it will do
@@ -48,7 +48,7 @@ flowchart LR
         W[WooCommerce]
     end
 
-    subgraph connector["Connector (built, except reconciliation)"]
+    subgraph connector["Connector"]
         I[Intake: verify, store, answer]
         K[Worker: claim, read, apply]
         R[Reconciliation: compare, repair, report]
@@ -56,7 +56,7 @@ flowchart LR
         M[Mappers: drop personal fields]
     end
 
-    subgraph pg["Postgres with row level security (tables built, findings planned)"]
+    subgraph pg["Postgres with row level security"]
         E[(Event queue)]
         D[(Common model)]
         F[(Findings)]
@@ -108,9 +108,6 @@ Facts that are unclear or contradict each other are listed in
 
 ## Open points
 
-- **Subscription check ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)).** Shopify's API does
-  not list subscriptions made in the app file, so the check needs a second signal
-  ([ADR 0002](docs/adr/0002-webhook-intake-and-reconciliation.md#6-check-that-webhooks-still-arrive)).
 - **Webhooks in the final run ([#9](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/9)).** A real store
   needs a public HTTPS address to send to. A free temporary tunnel is one option. Not decided.
 - **WooCommerce in the final run (#9).** It is not decided whether one of the two stores is a local WooCommerce shop.
@@ -202,6 +199,25 @@ just dead-events replay --tenant <tenant-id> --error-class temporary
 - A shop that refuses access gets the status `authorize_again`. Its events wait and lose no try until the status is
   `active` again. Connect the shop again to repair it (next section).
 
+### Reconciliation
+
+```sh
+just reconcile                                           # compare every shop when it is due, until it is stopped
+just reconcile --once                                    # the same, but stop when no shop is due
+just reconcile --shop <shop-id> --kind full              # one shop, now
+just reconcile --shop <shop-id> --report                 # the last runs and what they found
+```
+
+- It needs the same variables as the worker. Without the Shopify ones it compares WooCommerce shops only.
+- Each shop gets a change read every 15 minutes and a full comparison once a day. The first run loads the whole shop.
+- One process compares one shop at a time. Several processes can run side by side; a shop never has two runs at once.
+- A stopped or killed run is done again. SIGTERM or Ctrl-C ends it at the next request to the shop.
+- **Safety stop.** If more than 10 rows and more than 10% of them look gone, none is marked, and the log and the report
+  say `safety_stop`. Check that the address of the shop is right and that nobody restored an old copy. If the objects
+  were really deleted, run `just reconcile --shop <shop-id> --kind full --accept-gone` once.
+- It reports webhooks that are missing or not active, and changes that come without any event. It repairs neither.
+- What the classes mean: [data model](docs/data-model.md#what-a-comparison-found).
+
 ### Connect a shop
 
 ```sh
@@ -251,7 +267,7 @@ So revoke the old secret only after every shop got a new token. There is no comm
 
 | Path | What |
 |---|---|
-| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (the common model, and what a reader must keep), `readers.py` (client plus mapper for each platform), `mapping.py`, `shopify_mapper.py`, `woocommerce_mapper.py` (from platform data to the common model), `statuses.py` (all status values), `model.py` (newer state only), `dead_events.py` (list and replay), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `shopify_client.py` (reads by id and lists), `shopify_queries.py` (its queries), `budget.py` (the cost budget of a Shopify shop), `woocommerce_client.py` (reads by id and lists), `request_pace.py` (the pace of requests to a WooCommerce shop), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
+| `src/commerce_connector/` | the package: `db.py` (connections, tenant transaction), `setup_database.py` (roles), `migrate.py` (runner), `intake.py` (webhook routes), `worker.py` (claim, read, apply), `reader.py` (the common model, and what a reader must keep), `readers.py` (client plus mapper for each platform), `mapping.py`, `shopify_mapper.py`, `woocommerce_mapper.py` (from platform data to the common model), `statuses.py` (all status values), `model.py` (newer state only), `dead_events.py` (list and replay), `reconcile.py` (the comparison job), `comparison.py` (the classes of differences), `lists.py` (the lists of a whole shop), `connect.py` (connect a shop), `tokens.py` (one valid credential per shop), `shopify_oauth.py` (Shopify's token requests and callback check), `platform_http.py` (HTTPS with one deadline), `shopify_client.py` (reads by id and lists), `shopify_queries.py` (its queries), `budget.py` (the cost budget of a Shopify shop), `woocommerce_client.py` (reads by id and lists), `request_pace.py` (the pace of requests to a WooCommerce shop), `rotate_keys.py` (key rotation), `credentials.py` (stored secrets and their lock), `secret_box.py` (encryption, masked secrets) |
 | `src/commerce_connector/migrations/` | numbered SQL files, forward only |
 | `compose.yaml` | Postgres for development and tests |
 | `docs/` | data model, failure modes and decision records |
