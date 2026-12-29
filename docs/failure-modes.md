@@ -240,6 +240,9 @@ All in [test_reconcile.py](../tests/test_reconcile.py), except the last one.
   that it is gone.
 - **Many real deletes at once** (more than 10 rows and 10%) wait for a person, who starts `--accept-gone`. A few deletes
   in each of many change reads do not trigger the stop, because each run counts for itself. The worker has no such stop.
+  Variants count as rows, so one or two deleted products with many variants can be enough. The stop comes again in each
+  run until somebody starts `--accept-gone`. Until then a product that lost variants also keeps its old title, price and
+  status in the copy, unless an event about it comes.
 - **Webhooks that go to a wrong host.** The check of the WooCommerce webhooks compares the path only. "Webhooks silent"
   shows it after three change reads with changes. Lost stock events of Shopify are not part of that signal.
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.

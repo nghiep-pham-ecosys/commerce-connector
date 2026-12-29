@@ -218,7 +218,9 @@ just reconcile --shop <shop-id> --report                 # the last runs and wha
 - **Safety stop.** If more than 10 rows and more than 10% of them look gone, none is marked, and the log and the report
   say `safety_stop`. Check that the address of the shop is right and that nobody restored an old copy. If the objects
   were really deleted, run `just reconcile --shop <shop-id> --kind full --accept-gone` once. That lifts the stop for
-  **all** resources of the shop in this run: orders, products with their variants, and stock.
+  **all** resources of the shop in this run: orders, products with their variants, and stock. Variants and stock levels
+  count as rows, so one or two products with many variants can trigger the stop. It then comes again in each run until
+  you accept it, and a product that lost variants keeps its old title, price and status until then.
 - An object that three runs could not read is reported as `unreadable`, and the job goes on without it. Each full
   comparison tries it again.
 - It reports webhooks that are missing or not active, and changes that come without any event. It repairs neither.

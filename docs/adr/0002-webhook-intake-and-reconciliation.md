@@ -398,19 +398,22 @@ of the shop in that run.
 Parts count too, because an object can stay in the list and lose all of them: the variants of a product, and the levels
 of a stock item. A state that would mark a live part as gone is held back until the end of its list. Then all lost parts
 are counted against the live parts of the shop, together with those of the objects that are missing. If it is too much,
-none of these states is written. The row keeps its old source time, so the next full comparison finds it again. In a
+none of these states is written. The object then also keeps its old title, price and status. The row keeps its old source
+time, so the next full comparison finds it again. In a
 change read the same check covers what that list would remove.
 
 **An object that cannot be read.** A read by id can end with a temporary error each time, for example because a plugin
 breaks one order. Alone it would hold the first load and the cursor for ever. So after the third run that could not read
 it, it is reported as `unreadable`. The slice and the cursor then move on, and the run counts as complete. Every full
-comparison tries it again and reports it until it works. A repair starts the count anew, and so do 7 days without a
-failure.
+comparison tries it again and reports it until it works. A success starts the count anew: a repair, or a read or list
+that shows no difference (`readable_again`). So do 7 days without a failure.
 
-A shop that is away must not make its objects unreadable. So after a failed read the run asks for two stored objects of
-the same kind. If one of them is answered, the failure counts for the object. If none is, the list ends and nothing
-counts. The answer "this id does not exist" that the list contradicts comes from a shop that works, so it needs no such
-question. If nothing of this kind is stored yet, the next successful read decides, and ten failures in a row end the
+A shop that is away must not make its objects unreadable. So after a failed read the run asks for two objects of the
+same kind that could be read before: the one that was read last, and another one. If both fail, it tries the next three
+objects that the list would bring. Perhaps a plugin broke most of the old orders, and a healthy new one waits behind
+them. If one of all these is answered, the failure counts for the object, and the list goes on. If none is, the list
+ends and nothing counts. The answer "this id does not exist" that the list contradicts comes from a shop that works, so
+it needs no such question, and it is tried twice only, not five times. If nothing of this kind is stored yet, the next successful read decides, and ten failures in a row end the
 list. One case stays: a shop with fewer than ten orders, none of them ever read, while other reads work. After three runs
 these orders are `unreadable`, and the full comparison adds them when they work again.
 
@@ -418,7 +421,7 @@ these orders are `unreadable`, and the full comparison adds them when they work 
 tried again after 5 minutes (full: 1 hour), a run without an end at once. If a database error ends two runs in a row, the
 second one gets the end `database` and waits like any other failure. Change reads go before full comparisons. But with
 more change reads than one process can do, a full comparison would never start. So one that is more than 1 hour late goes
-first, and after it a change read has its turn.
+first, and after it a change read has its turn. A shop that never had a complete full comparison counts as late at once.
 
 ### 5. Platform clients
 

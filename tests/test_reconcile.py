@@ -772,6 +772,86 @@ class UnreadableTest(ReconcileTest):
         self.complete()
         self.assertEqual(self.live(), {1, 2, 3, 4})
 
+    def test_healthy_order_behind_broken_ones_is_read(self) -> None:
+        """Every stored order is broken, so none of them can show that the shop answers."""
+        self.store.orders = [order(number, seconds=number) for number in range(1, 21)]
+        self.complete()
+        self.store.orders[0] |= {"date_modified_gmt": when(9000), "total": 1}
+        self.store.orders.append(order(100, seconds=9100))
+        with self.broken(*range(1, 21)):
+            self.assertEqual(self.run_job(), "temporary")
+            self.assertIn(100, self.live())
+            self.assertIn(("order", "1", "not_repaired", "none"), self.findings())
+            # From now on order 100 has the newest read, so it is asked first.
+            self.assertEqual(self.run_job(), "temporary")
+            self.complete()
+        self.assertEqual(self.findings(), [("order", "1", "unreadable", "none")])
+
+    def test_missing_order_behind_broken_ones_is_marked(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 21)]
+        self.complete()
+        del self.store.orders[8:10]
+        # Order 10 was deleted. Nobody can read number 9, and the list does not have it.
+        with self.broken(*range(1, 10), *range(11, 21)):
+            self.assertEqual(self.run_job(FULL), "temporary")
+        self.assertNotIn(10, self.live())
+        self.assertIn(9, self.live())
+
+    def test_success_in_the_first_load_ends_the_count(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 6)]
+        with self.broken(3):
+            for _ in range(2):
+                self.assertEqual(self.run_job(), "temporary")
+        self.complete()
+        self.store.orders[2] |= {"date_modified_gmt": when(9000), "total": 9}
+        with self.broken(3):
+            self.assertEqual(self.run_job(), "temporary")
+            self.assertEqual(self.findings(), [("order", "3", "not_repaired", "none")])
+        self.complete()
+        self.assertEqual(self.differences(), [])
+
+    def test_success_without_a_difference_ends_the_count(self) -> None:
+        self.store.products = [product(501), product(502, kind="variable"), variation(601, 502)]
+        self.complete()
+        for _ in range(3):
+            with self.broken(502):
+                self.assertEqual(self.run_job(FULL), "temporary")
+                self.assertEqual({row[1:3] for row in self.findings()}, {("502", "not_repaired")})
+            self.complete(FULL)
+            # The stock of the product could not be read either.
+            self.assertEqual(self.findings(), [(one, "502", "readable_again", "none") for one in ("product", "stock")])
+        self.complete(FULL)
+        self.assertEqual(self.findings(), [])
+
+    def test_order_that_the_worker_repaired_ends_the_count(self) -> None:
+        self.complete()
+        self.store.orders[0] |= {"date_modified_gmt": when(60), "total": 9}
+        with self.broken(1001):
+            for _ in range(2):
+                self.assertEqual(self.run_job(), "temporary")
+        self.event("order.updated", 1001)
+        self.work()
+        self.complete()
+        self.assertEqual(self.findings(), [("order", "1001", "readable_again", "none")])
+
+    def test_order_that_overlaps_each_time_is_given_up_too(self) -> None:
+        """Its reads work, so they must not end the count."""
+        self.complete()
+        self.store.orders[0] |= {"date_modified_gmt": when(60), "total": 9}
+        with mock.patch.object(reconcile.model, "store", side_effect=reconcile.model.OverlapError):
+            for expected in ("overlapping_read", "overlapping_read", None, None):
+                self.assertEqual(self.run_job(), expected)
+        self.assertEqual(self.findings(), [("order", "1001", "unreadable", "none")])
+
+    def test_order_that_the_shop_cannot_load_is_asked_twice_only(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 6)]
+        self.complete()
+        self.store.unloadable = {1, 2, 3}
+        self.woo.asked.clear()
+        self.assertEqual(self.run_job(FULL), "temporary")
+        for number in (1, 2, 3):
+            self.assertEqual(self.woo.paths().count(f"orders/{number}"), 2)
+
     def test_only_order_of_a_shop_does_not_block_it(self) -> None:
         """No other order can show that orders work, so this is decided at the end of the third run."""
         with self.broken(1001):
@@ -967,8 +1047,8 @@ class CursorTest(ReconcileTest):
         self.store.orders += [order(number, seconds=60) for number in range(1, 50)]
         with mock.patch.object(self.readers.readers["woocommerce"], "read", side_effect=TemporaryError) as read:
             self.assertEqual(self.run_job(), "temporary")
-        # One new order, and the one that is stored. After that nobody asks for the other 48.
-        self.assertEqual(read.call_count, 2 * self.job.settings.tries)
+        # One new order, the one that is stored, and the next three twice. Nobody asks for the other 45.
+        self.assertEqual(read.call_count, 2 * self.job.settings.tries + 3 * 2)
         self.assertEqual(self.findings(), [])
 
     def test_object_that_cannot_be_read_is_reported_and_stops_nothing(self) -> None:

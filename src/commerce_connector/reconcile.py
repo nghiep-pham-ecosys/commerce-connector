@@ -60,6 +60,7 @@ RUN_LOCK = 7_301_005
 # Classes of findings that are no difference of one object. The others are in comparison.py and lists.py.
 UNREADABLE = "unreadable"
 NOT_REPAIRED = "not_repaired"
+READABLE_AGAIN = "readable_again"
 SAFETY_STOP = "safety_stop"
 LIST_NOT_WHOLE = "list_not_whole"
 WEBHOOKS_SILENT = "webhooks_silent"
@@ -92,6 +93,7 @@ class Settings:
     unreadable_after: int = 3  # so many runs could not read an object, while the shop answered: go on without it
     failure_days: float = 7  # how far back these runs may lie
     witnesses: int = 2  # stored objects that are asked for to see if the shop answers
+    ahead: int = 3  # if they fail too: so many of the next objects are tried before the list ends
     bad_reads: int = 10  # if nothing is stored yet, so many failed reads in a row end the list
     backoff_base: float = 2
     longest_wait: float = 10 * 60  # all waits for one request together; a longer pause ends the run
@@ -105,7 +107,10 @@ class Settings:
     def __post_init__(self) -> None:
         if min(self.changes_every, self.full_every, self.first_slice_days, self.read_timeout, self.poll) <= 0:
             raise ValueError("every time must be above zero")
-        if min(self.tries, self.overlap_tries, self.bad_reads, self.silent_runs, self.unreadable_after) < 1:
+        if (
+            min(self.tries, self.overlap_tries, self.bad_reads, self.silent_runs, self.unreadable_after, self.witnesses)
+            < 1
+        ):
             raise ValueError("every number of tries must be at least 1")
         if self.overlap < 0 or not 0 <= self.gone_share <= 1 or self.gone_rows < 0:
             raise ValueError("overlap and gone_rows must be zero or more, gone_share a part of one")
@@ -176,7 +181,9 @@ class Run:
         self._undone: dict[tuple[str, str], str] = {}  # objects that wait for the next run, with the error
         self._unproven: list[tuple[Resource, str, str]] = []  # failed reads that may be the fault of the shop
         self._history: dict[tuple[str, str], tuple[int, bool]] = {}  # failed runs, given up
-        self._answered = False  # was any read by id answered?
+        self._answered: dict[Resource, str] = {}  # the last object of each kind that could be read in this run
+        self._left: set[tuple[str, str]] = set()  # objects that this run could not finish
+        self._ahead: list[str] = []  # the objects that this list will ask for next
         self._held: list[Held] = []
         self._allowed = 0  # so many parts may the next write mark as gone
         self.id: UUID | None = None
@@ -269,9 +276,10 @@ class Run:
                 waited += wait
                 if waited > self.settings.longest_wait:
                     raise
-            except TemporaryError:
+            except TemporaryError as error:
                 failures += 1
-                if failures >= tries:
+                # Such an answer is no outage, and it seldom changes. The second try is for a change between requests.
+                if failures >= (min(tries, 2) if isinstance(error, NotLoadedError) else tries):
                     raise
                 wait = self.settings.backoff_base * 2 ** (failures - 1) * random.uniform(0.5, 1)
             self.pause(wait)
@@ -405,9 +413,9 @@ class Run:
             objects = 0 if resource is Resource.STOCK else len(gone)
             return self._too_many(objects, len(stored)) or self._too_many(parts, live_parts)
 
-        for source_id, _ in stored:
-            if source_id in seen:
-                continue
+        absent = [source_id for source_id, _ in stored if source_id not in seen]
+        for position, source_id in enumerate(absent, start=1):
+            self._ahead = absent[position : position + self.settings.ahead]
             found = self._read(resource, source_id)
             if found is None:
                 continue  # it could not be read, which is reported there
@@ -415,7 +423,8 @@ class Run:
             state = None if states is None else states[0]
             if not comparison.is_gone(state):
                 # The list leaves it out, for example because of its status.
-                self._examine(resource, source_id, None, states, number)
+                for one in self._examine(resource, source_id, None, states, number):
+                    self._note_success(Resource.STOCK if isinstance(one, Stock) else resource, one.source_id)
                 continue
             gone.append((source_id, state, number))
             gone_parts += self._live_parts(resource, source_id)
@@ -529,8 +538,17 @@ class Run:
             for resource in {row.resource for row in page.rows}:
                 ids = [row.source_id for row in page.rows if row.resource is resource]
                 stored[resource] = comparison.load(conn, *self._key, resource, ids)
+        differ = [
+            row
+            for row in page.rows
+            if row.problem is None
+            and comparison.classify(row, stored[row.resource].get(row.source_id), number.value) is not None
+        ]
         for row in page.rows:
             self.counts.compared += 1
+            if differ and differ[0] is row:
+                differ.pop(0)
+            self._ahead = [other.source_id for other in differ if other.resource is row.resource]
             if seen is not None:
                 seen[row.resource].add(row.source_id)
             if row.problem is not None:
@@ -539,6 +557,8 @@ class Run:
             kind = None
             if not row.look_inside or self.kind == CHANGES:
                 if comparison.classify(row, stored[row.resource].get(row.source_id), number.value) is None:
+                    if not row.look_inside:
+                        self._note_success(row.resource, row.source_id)  # for example, a worker repaired it
                     continue
                 # A repair of a row before this one can have settled it: a product comes with its stock.
                 with self._transaction() as conn:
@@ -557,6 +577,7 @@ class Run:
                 seen[row.resource].discard(row.source_id)  # it went away behind the list, so it is asked for again
             back_at = number if kind == comparison.WENT_BACK else None
             for state in self._examine(row.resource, row.source_id, back_at, states, again):
+                self._note_success(Resource.STOCK if isinstance(state, Stock) else row.resource, state.source_id)
                 if seen is not None:
                     resource = Resource.STOCK if isinstance(state, Stock) else row.resource
                     if resource in seen:
@@ -584,7 +605,7 @@ class Run:
                 self._blame_the_objects()
             return None
         self._undone.pop(key, None)
-        self._answered = True
+        self._answered[resource] = source_id
         if any(one[0] is resource for one in self._unproven):
             self._blame_the_objects()
         if states is not None and states[0].source_id != source_id:
@@ -602,13 +623,19 @@ class Run:
         Raises an error if they fail too. Then the list ends, and no failure counts.
         """
         answered = self._others_answer(resource)
+        if answered is False:
+            # Perhaps most of the stored ones are broken. A healthy object behind this one must still get its turn.
+            answered = self._any_answers(resource, self._ahead[: self.settings.ahead], tries=2)
         if answered is False or (answered is None and len(self._unproven) >= self.settings.bad_reads):
             self._unproven = []
             raise TemporaryError("no object of this kind can be read")
         return bool(answered)  # None: nobody to ask yet, so the next reads show it
 
     def _others_answer(self, resource: Resource) -> bool | None:
-        """Can objects of this kind be read that could be read before? None: nothing is stored."""
+        """Can objects of this kind be read that could be read before? None: there is none.
+
+        First the one that was read last, in this run or before it. It is the most likely one to work.
+        """
         table, column = {
             Resource.ORDER: ("shop_order", "source_id"),
             Resource.PRODUCT: ("product", "source_id"),
@@ -616,18 +643,27 @@ class Run:
         }[resource]
         failed = [source_id for _, source_id, _ in self._unproven] + [source_id for _, source_id in self._history]
         with self._transaction() as conn:
-            stored = conn.execute(
+            rows = conn.execute(
                 f"""
-                select {column} from (
-                    select distinct {column} from {table}
+                with stored as (
+                    select {column} as id, max(read_number) as number from {table}
                     where tenant_id = %s and shop_id = %s and gone_at is null and {column} <> all (%s::text[])
-                ) stored order by random() limit %s
+                    group by 1
+                )
+                (select id from stored order by number desc limit 1)
+                union all
+                (select id from stored order by random() limit %s)
                 """,
                 (*self._key, failed, self.settings.witnesses),
             ).fetchall()
-        for (source_id,) in stored:
+        last = [source_id for kind, source_id in self._answered.items() if kind is resource and source_id not in failed]
+        found = list(dict.fromkeys([*last, *(source_id for (source_id,) in rows)]))[: self.settings.witnesses]
+        return self._any_answers(resource, found) if found else None
+
+    def _any_answers(self, resource: Resource, source_ids: list[str], tries: int | None = None) -> bool:
+        for source_id in source_ids:
             try:
-                self._read_once(resource, source_id)
+                self._read_once(resource, source_id, tries)
                 return True
             except (ShopNotActiveError, SetupError):
                 raise
@@ -635,7 +671,17 @@ class Run:
                 return True
             except TemporaryError:
                 continue
-        return False if stored else None
+        return False
+
+    def _note_success(self, resource: Resource, source_id: str) -> None:
+        """An object that earlier runs could not read is fine now. Without this, single failures would add up."""
+        key = (resource, source_id)
+        if key not in self._history or key in self._left:
+            return
+        if any(one.resource is resource and one.state.source_id == source_id for one in self._held):
+            return  # not written yet; if it is, the repair ends the count
+        del self._history[key]
+        self._report(resource, source_id, READABLE_AGAIN)
 
     def _blame_the_objects(self) -> None:
         """The shop answers, so the reads that failed are the fault of their objects."""
@@ -644,7 +690,7 @@ class Run:
             self._leave(resource, source_id, kind)
 
     def _load_history(self) -> dict[tuple[str, str], tuple[int, bool]]:
-        """For each object that earlier runs could not read: how many runs, and was it given up? A repair ends it."""
+        """For each object that earlier runs could not read: how many runs, and was it given up? A success ends it."""
         with self._transaction() as conn:
             rows = conn.execute(
                 """
@@ -658,7 +704,7 @@ class Run:
                       select 1 from reconciliation_finding g
                       join reconciliation_run s on s.tenant_id = g.tenant_id and s.id = g.run_id
                       where g.tenant_id = f.tenant_id and g.source_id = f.source_id and g.resource = f.resource
-                        and s.shop_id = r.shop_id and g.action <> 'none' and g.id > f.id
+                        and s.shop_id = r.shop_id and (g.action <> 'none' or g.difference_class = %(success)s) and g.id > f.id
                   )
                 group by f.resource, f.source_id
                 """,
@@ -668,6 +714,7 @@ class Run:
                     "seconds": self.settings.failure_days * 86400,
                     "failed": NOT_REPAIRED,
                     "given_up": UNREADABLE,
+                    "success": READABLE_AGAIN,
                 },
             ).fetchall()
         return {(resource, source_id): (runs, given_up) for resource, source_id, runs, given_up in rows}
@@ -714,6 +761,7 @@ class Run:
         the full comparison tries it again each time.
         """
         key = (resource, source_id)
+        self._left.add(key)
         runs, given_up = self._history.get(key, (0, False))
         if given_up or runs + 1 >= self.settings.unreadable_after:
             self._undone.pop(key, None)
@@ -759,6 +807,7 @@ class Run:
             self.counts.loaded += 1
         else:
             self.counts.repaired += 1
+            self._history.pop((row.resource, row.source_id), None)  # the finding above ends the count
         self.counts.marked_gone += lost
         # A worker can have read a delete after our read and before our commit. It found no row and closed its event.
         # Its number is higher than ours and was committed before it asked, so it is visible now.
