@@ -409,9 +409,10 @@ comparison tries it again and reports it until it works. A success starts the co
 that shows no difference (`readable_again`). So do 7 days without a failure.
 
 A shop that is away must not make its objects unreadable. So after a failed read the run asks for two objects of the
-same kind that could be read before: the one that was read last, and another one. If both fail, it tries the next three
-objects that the list would bring. Perhaps a plugin broke most of the old orders, and a healthy new one waits behind
-them. If one of all these is answered, the failure counts for the object, and the list goes on. If none is, the list
+same kind that could be read before: the one that was read last, and another one. If both fail, it tries up to
+three of the next objects on the same page of the list that differ from the copy. Perhaps a plugin broke most of the old
+orders, and a healthy new one waits behind them. Known limit (#20): objects on the next page are not tried, and objects
+already known as unreadable can take the three places. Then the list ends there, and nothing is written or counted. If one of all these is answered, the failure counts for the object, and the list goes on. If none is, the list
 ends and nothing counts. The answer "this id does not exist" that the list contradicts comes from a shop that works, so
 it needs no such question, and it is tried twice only, not five times. If nothing of this kind is stored yet, the next successful read decides, and ten failures in a row end the
 list. One case stays: a shop with fewer than ten orders, none of them ever read, while other reads work. After three runs
