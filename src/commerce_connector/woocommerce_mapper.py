@@ -11,6 +11,7 @@ https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/inclu
 https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-product-variations-controller.php
 """
 
+from datetime import UTC, datetime
 from decimal import ROUND_HALF_EVEN, Context, Decimal, Inexact
 
 from commerce_connector import mapping, statuses
@@ -32,6 +33,11 @@ LINE_FIELDS = ("id", "name", "product_id", "variation_id", "sku", "quantity", "s
 _SHARED = ("id", "sku", "price", "manage_stock", "stock_quantity", "date_modified_gmt")
 PRODUCT_FIELDS = (*_SHARED, "type", "status", "name")
 VARIATION_FIELDS = _SHARED
+# For stock also `status`: what is in the trash has no stock.
+
+# A draft that another program stored without a date and that nobody saved since has no time of its last change. It
+# counts as older than every change, so the first real time wins.
+NEVER_SAVED = datetime(1970, 1, 1, tzinfo=UTC)
 
 LOCATION = "default"  # WooCommerce has one quantity for each item and no locations
 # A unit price is a quotient, and 10 / 3 has no end. Its digits do not depend on the settings of the caller.
@@ -90,7 +96,7 @@ def product(record: Record) -> Product:
     if kind == "variation":
         raise MappingError("product.type is variation: the parent product must be read")
     currency = mapping.currency(record.currency, "currency of the shop")
-    changed = fields.time("date_modified_gmt", gmt=True)
+    changed = _changed(fields, NEVER_SAVED)
     source_id = _id(fields, "id")
 
     def variant(item: Fields) -> Variant:
@@ -102,9 +108,7 @@ def product(record: Record) -> Product:
             sku=item.label("sku"),
             price=None if no_price else item.amount("price", TYPED_PRICE),
             currency=currency,
-            source_updated_at=(
-                changed if item.is_null("date_modified_gmt") else item.time("date_modified_gmt", gmt=True)
-            ),
+            source_updated_at=_changed(item, changed),
         )
 
     if record.children or kind.startswith("variable"):  # plugins add kinds such as "variable-subscription"
@@ -124,13 +128,30 @@ def product(record: Record) -> Product:
 
 
 def stock(record: Record) -> Stock:
-    """The stock of one product or variation. If its parent holds the stock, it has no level of its own."""
+    """The stock of one product or variation. It has no level of its own if its parent holds the stock, or if it is
+    in the trash."""
+    return _stock(Fields(record.fields, "stock"), NEVER_SAVED)
+
+
+def stocks(record: Record) -> tuple[Stock, ...]:
+    """The stock of a product that was read by id, and of each of its variations."""
     fields = Fields(record.fields, "stock")
+    changed = _changed(fields, NEVER_SAVED)
+    variations = mapping.objects(record.children, "stock.variations")
+    return (_stock(fields, NEVER_SAVED), *(_stock(item, changed) for item in variations))
+
+
+def _stock(fields: Fields, never_saved: datetime) -> Stock:
     levels = ()
-    if fields.value("manage_stock") != "parent":
+    if fields.value("manage_stock") != "parent" and fields.text("status") != "trash":
         available = fields.quantity("stock_quantity") if fields.flag("manage_stock") else None
-        levels = (StockLevel(LOCATION, available, fields.time("date_modified_gmt", gmt=True)),)
+        levels = (StockLevel(LOCATION, available, _changed(fields, never_saved)),)
     return Stock(_id(fields, "id"), levels, complete=True)
+
+
+def _changed(fields: Fields, never_saved: datetime) -> datetime:
+    """WordPress sends null for an object without a time."""
+    return never_saved if fields.is_null("date_modified_gmt") else fields.time("date_modified_gmt", gmt=True)
 
 
 def _id(fields: Fields, name: str) -> str:

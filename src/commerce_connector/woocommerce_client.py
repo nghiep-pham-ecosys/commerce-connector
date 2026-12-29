@@ -1,9 +1,10 @@
 """The client for WooCommerce's REST API `wc/v3`: careful with a small server, and no error as "no data".
 
-Two ways to read:
+Three ways to read:
 
     client.read(request, timeout)       one resource with everything that belongs to it, or None if it does not exist
     client.listing(tenant, shop, ...)   an iterator over pages, for the comparison of a whole shop
+    client.webhooks(tenant, shop, ...)  the webhooks of the shop, for the check that they still work
 
 Both return the JSON of the shop (`Record`), cut down to the fields named here. `woocommerce_mapper` makes
 the common model from it.
@@ -93,6 +94,8 @@ PRODUCT = STOCK | _fields("name sku price date_created_gmt")
 VARIATION = _fields(
     "id status sku price date_created_gmt date_modified_gmt manage_stock stock_quantity stock_status"
 )
+WEBHOOK = _fields("id status topic delivery_url")
+MAX_WEBHOOK_PAGES = 10
 
 _ABSENT = object()
 
@@ -135,6 +138,14 @@ class Page:
     # The shop counted objects here that it did not show, for example an order that it cannot load itself. The list
     # is then not whole: what is missing in it may still exist.
     hidden: bool = False
+    total: int = 0  # how many objects the whole list has, as the shop counts them
+
+
+@dataclass(frozen=True)
+class Webhook:
+    topic: str
+    status: str  # "active", "paused" or "disabled"
+    address: Secret  # the path of ours holds the key of the shop, and others may hold secrets too
 
 
 class TooManyObjects(PermanentError):
@@ -154,18 +165,23 @@ class Query:
     fields: Fields
     by_id: bool  # by id, else by the time of the last change
     dp: bool = False
-    span: bool = True  # False: only the whole list, without `start` and `end`
+    # `start` and `end` go by the clock on the wall of the shop, not by UTC: for each limit the digits count, and its
+    # zone is ignored. That is good enough to cut a list into parts without a gap, and for nothing else.
+    local_span: bool = False
 
 
 # For a list by update: the time in the zone of the shop. Only `_Pages` uses it.
 _LOCAL = _fields("date_modified")
 # The time of `start` and `end` is the creation for a list by creation, and the last change for a list by update. A
-# list by creation goes by id, which never changes. Products have no span there: WordPress gives a draft that was never
-# published no creation time in GMT, and a filter by time then leaves it out without a word.
+# list by creation goes by id, which never changes. For products its span goes by the local time: WordPress gives a
+# draft that was never published no creation time in GMT, and a span by GMT that has a start leaves it out without a
+# word. The local time (`post_date`) is always there.
 # https://github.com/WordPress/WordPress/blob/7.0/wp-includes/post.php (`date_floating`)
+# https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php
+# (`prepare_objects_query`)
 ORDERS_BY_CREATION = Query("OrdersByCreation", "orders", ORDER_IN_A_LIST, by_id=True, dp=True)
 ORDERS_BY_UPDATE = Query("OrdersByUpdate", "orders", ORDER_IN_A_LIST | _LOCAL, by_id=False, dp=True)
-PRODUCTS_BY_CREATION = Query("ProductsByCreation", "products", PRODUCT, by_id=True, span=False)
+PRODUCTS_BY_CREATION = Query("ProductsByCreation", "products", PRODUCT, by_id=True, local_span=True)
 PRODUCTS_BY_UPDATE = Query("ProductsByUpdate", "products", PRODUCT | _LOCAL, by_id=False)
 LISTINGS = (ORDERS_BY_CREATION, ORDERS_BY_UPDATE, PRODUCTS_BY_CREATION, PRODUCTS_BY_UPDATE)
 
@@ -270,9 +286,28 @@ class WooCommerceClient:
         """
         if query not in LISTINGS:
             raise ValueError("this query is not a listing")
-        if not query.span and (start or end):
-            raise ValueError("this list has no span of time, because it would leave out drafts")
         return Listing(self, tenant_id, shop_id, query, _time_filter(query, start, end), page_timeout_seconds)
+
+    def webhooks(self, tenant_id: UUID, shop_id: UUID, timeout_seconds: float) -> list[Webhook]:
+        """All webhooks of the shop, also those of other programs. The user of the key needs `manage_woocommerce`.
+
+        https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version1/class-wc-rest-webhooks-v1-controller.php
+        """
+
+        def shape(rows: object) -> list[Webhook] | None:
+            kept = [_cut(row, WEBHOOK) for row in rows] if isinstance(rows, list) else [None]
+            if not all(row and isinstance(row["topic"], str) and isinstance(row["status"], str) for row in kept):
+                return None
+            return [Webhook(row["topic"], row["status"], Secret(str(row["delivery_url"] or "-"))) for row in kept]
+
+        reading, found = _Reading(self, tenant_id, shop_id, timeout_seconds), []
+        for page in range(MAX_WEBHOOK_PAGES):
+            place = {"per_page": PER_PAGE, "offset": page * PER_PAGE, "orderby": "id", "order": "asc"}
+            rows, answer = reading._ask("webhooks", place | {"status": "all", "_fields": ",".join(WEBHOOK)}, shape)
+            found += rows
+            if _total(answer) <= (page + 1) * PER_PAGE:
+                return found
+        raise PermanentError("the shop has too many webhooks")
 
 
 class Listing:
@@ -308,7 +343,7 @@ class Listing:
         rows, total = reading.page(query.path, query.fields, self._pages, **more)
         hidden = _hidden(rows, total, self._pages.offset)
         records = tuple(self._record(row) for row in self._pages.take(rows, total))
-        return Page(records, self._pages.finished, hidden)
+        return Page(records, self._pages.finished, hidden, total)
 
     def _record(self, row: dict) -> Record:
         complete = self._query.path == "products" and row["type"] in WITHOUT_VARIATIONS
@@ -592,7 +627,7 @@ def _time_filter(query: Query, start: datetime | None, end: datetime | None) -> 
         span[f"{prefix}after"] = _second(start - timedelta(seconds=1))
     if end:
         span[f"{prefix}before"] = _second(end + timedelta(microseconds=999_999))
-    return span | ({"dates_are_gmt": "true"} if span else {})
+    return span | ({"dates_are_gmt": "true"} if span and not query.local_span else {})
 
 
 def _second(moment: datetime) -> str:

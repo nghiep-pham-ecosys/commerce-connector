@@ -9,6 +9,10 @@ https://shopify.dev/docs/apps/build/authentication-authorization/access-tokens#t
 The GraphQL endpoint has one bucket of points per shop, on its own clock. It reserves the requested cost, runs the
 query, and gives the unused part back.
 https://shopify.dev/docs/apps/build/apis/graphql-admin/rate-limits
+
+A list is filtered and sorted anew for each page, and a cursor is a position in that order. So an object that moves in
+front of the cursor is not received.
+https://shopify.dev/docs/api/usage/pagination-graphql#read-every-node-in-a-list
 """
 
 import json
@@ -93,7 +97,7 @@ class _Store:
         self.installed = True
         self.bucket = Bucket()
         self.currency = "USD"
-        # The objects by the name of the list that shows them, newest first. Children are plain lists.
+        # The objects by the name of the list that shows them. Children are plain lists.
         self.objects: dict[str, list[dict]] = {"orders": [], "products": [], "inventoryItems": []}
         self.refused: set[str] = set()  # access tokens that get a 401
         self.denied: set[str] = set()  # root fields that the app may not read
@@ -323,12 +327,34 @@ class FakeShopify:
             for item in store.objects[root]:
                 child = next((name for name in CHILDREN.values() if name in item), None)
                 nodes.append(item | ({child: self._page(store, item[child], 10, None)} if child else {}))
-            return select(self._page(store, nodes, wanted.first, after), wanted)
+            shown = self._page(store, nodes, wanted.first, after) if store.paging else self._list(nodes, wanted, variables)
+            return select(shown, wanted)
         found = next((item for item in store.objects[LISTS[root]] if item["id"] == variables["id"]), None)
         if found is None:
             return None
         child = CHILDREN[root]
         return select(found | {child: self._page(store, found[child], wanted.fields[child].first, after)}, wanted)
+
+    @staticmethod
+    def _list(nodes: list[dict], wanted, variables: dict) -> dict:
+        """All lists of the client ask for `reverse`. The default sort key is the id."""
+        found = re.search(r"sortKey : (\w+)", wanted.arguments)
+        column = {"CREATED_AT": "createdAt", "UPDATED_AT": "updatedAt"}.get(found[1] if found else "")
+
+        def place(node: dict) -> tuple[str, int]:
+            return node[column] if column else "", int(node["id"].rpartition("/")[2])
+
+        for field, limit, moment in re.findall(r"(\w+_at):(>=|<)'([^']+)'", variables.get("filter") or ""):
+            name = {"created_at": "createdAt", "updated_at": "updatedAt"}[field]
+            nodes = [node for node in nodes if (node[name] >= moment if limit == ">=" else node[name] < moment)]
+        if after := variables.get("after"):
+            value, _, number = after.partition("|")
+            nodes = [node for node in nodes if place(node) < (value, int(number))]
+        nodes = sorted(nodes, key=place, reverse=True)
+        page = nodes[: wanted.first]
+        more = len(nodes) > len(page)
+        cursor = "|".join(map(str, place(page[-1]))) if more else None
+        return {"nodes": page, "pageInfo": {"hasNextPage": more, "endCursor": cursor}}
 
     @staticmethod
     def _page(store: _Store, items: list[dict], first: int, after: str | None) -> dict:

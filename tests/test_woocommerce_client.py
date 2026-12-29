@@ -989,9 +989,34 @@ class ListingTest(ClientTest):
         self.assertEqual((self.ids(page.records), page.records[1].fields["date_created_gmt"]), ([1, 2, 3], None))
         (page,) = self.listing(PRODUCTS_BY_UPDATE, start=datetime(2026, 1, 1, tzinfo=UTC))
         self.assertEqual(self.ids(page.records), [1, 2, 3])
-        for span in ({"start": datetime(2026, 1, 1, tzinfo=UTC)}, {"end": datetime(2027, 1, 1, tzinfo=UTC)}):
-            with self.subTest(span=span), self.assertRaisesRegex(ValueError, "would leave out drafts"):
-                self.listing(PRODUCTS_BY_CREATION, **span)
+
+    def test_span_of_products_goes_by_the_local_time_and_leaves_out_no_draft(self) -> None:
+        """The digits of the limits are the ones of the clock on the wall of the shop."""
+        self.store.zone = ZoneInfo("Asia/Ho_Chi_Minh")
+        zero = "0000-00-00T00:00:00"
+        draft = product(2, status="draft") | {"date_created_gmt": zero, "date_created": "2026-12-01T07:30:00"}
+        self.store.products = [product(1), draft, product(3)]
+        middle = datetime(2026, 12, 1, 7, 10, tzinfo=UTC)
+        (page,) = self.listing(PRODUCTS_BY_CREATION, end=middle)
+        self.assertEqual(self.ids(page.records), [1, 3])  # created in the first minute after 00:00 GMT
+        (page,) = self.listing(PRODUCTS_BY_CREATION, start=middle)
+        self.assertEqual(self.ids(page.records), [2])
+        self.assertNotIn("dates_are_gmt", self.woo.asked[-1].query)
+        self.assertEqual(self.woo.asked[-1].query["after"], "2026-12-01T07:09:59")
+
+    def test_webhooks_are_read_and_their_address_is_masked(self) -> None:
+        address = "https://connector.example.com/webhooks/woocommerce/PRIVATE-KEY"
+        row = {"id": 1, "status": "paused", "topic": "order.updated", "delivery_url": address, "secret": "S"}
+        self.store.webhooks = [row]
+        (found,) = self.client.webhooks(self.acme, self.shop, 30)
+        self.assertEqual((found.topic, found.status, found.address.reveal()), ("order.updated", "paused", address))
+        self.assertNotIn("PRIVATE-KEY", repr(found))
+        self.store.webhooks = [row | {"status": None}]
+        with self.assertRaises(TemporaryError):
+            self.client.webhooks(self.acme, self.shop, 30)
+
+    def test_page_names_the_length_of_the_whole_list(self) -> None:
+        self.assertEqual([page.total for page in self.listing()], [250] * 3)
 
     def test_long_run_of_hidden_objects_is_named(self) -> None:
         self.store.unloadable = set(range(5, 110))
@@ -1123,7 +1148,7 @@ class FieldTest(TestCase):
     ALLOWED = set(
         """
         id number status currency total date_created_gmt date_modified_gmt refunds line_items
-        name product_id variation_id sku quantity price subtotal
+        name product_id variation_id sku quantity price subtotal topic delivery_url
         type parent_id manage_stock stock_quantity stock_status date_modified
         """.split()
     )
@@ -1132,6 +1157,7 @@ class FieldTest(TestCase):
         for fields in (woocommerce_client.ORDER, woocommerce_client.STOCK, woocommerce_client.PRODUCT):
             self.check(fields)
         self.check(woocommerce_client.VARIATION)
+        self.check(woocommerce_client.WEBHOOK)
         for query in LISTINGS:
             self.check(query.fields)
 

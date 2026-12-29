@@ -7,6 +7,8 @@ It copies what the source of release 11.4.1 does, also where that is surprising:
   * An order or product that the shop cannot load gives "invalid ID" too, and a list counts it but does not show it.
   * A page behind the end of a list says that the total is 0.
   * `_fields` works for the first level only, and `_links` comes in any case.
+  * A creation time without `dates_are_gmt` is compared with `post_date`, which is the local time and which every
+    product has, also a draft (`date_created` here, made from the GMT time if a test does not set it).
 
 All keys start with a marker, so that a test can search for them in logs.
 https://github.com/woocommerce/woocommerce/tree/11.4.1/plugins/woocommerce/includes/rest-api/Controllers
@@ -66,6 +68,7 @@ class Shop:
     currency: str = "USD"
     orders: list[dict] = field(default_factory=list)
     products: list[dict] = field(default_factory=list)  # and variations
+    webhooks: list[dict] = field(default_factory=list)
     unloadable: set[int] = field(default_factory=set)
     unlisted: set[int] = field(default_factory=set)  # found by id, but counted and not shown in a list
     # Set: products and orders are in the posts table, which is sorted by the local time.
@@ -198,6 +201,11 @@ class FakeWooCommerce:
             if not may_read:
                 raise refused
             return self._shown({"code": shop.currency, "name": PERSON, "symbol": "$"}, query), None
+        if path == "webhooks":
+            if not may_read:
+                raise refused
+            start, size = int(query["offset"]), int(query["per_page"])
+            return [self._shown(row, query) for row in shop.webhooks[start : start + size]], len(shop.webhooks)
         if found := re.fullmatch(r"(orders|products)/([0-9]+)", path):
             kind, number = found[1], int(found[2])
             item = next((item for item in getattr(shop, kind) if item["id"] == number), None)
@@ -234,18 +242,23 @@ class FakeWooCommerce:
         rows = [row for row in rows if row["status"] != "trash"]
         if "include" in query:
             rows = [row for row in rows if row["id"] == int(query["include"])]
-        # Both limits are exclusive, and without this parameter they would be in the time of the shop.
-        for name, column in (("", "date_created_gmt"), ("modified_", "date_modified_gmt")):
+        for row in rows:
+            for name in ("date_created", "date_modified"):
+                if not row[f"{name}_gmt"].startswith("0000"):
+                    moment = datetime.fromisoformat(row[f"{name}_gmt"]).replace(tzinfo=UTC)
+                    row[name] = moment.astimezone(shop.zone or UTC).strftime("%Y-%m-%dT%H:%M:%S")
+                else:
+                    row.setdefault(name, row[f"{name}_gmt"])
+        # Both limits are exclusive, and without this parameter they are in the time of the shop.
+        gmt = "_gmt" if query.get("dates_are_gmt") == "true" else ""
+        for name, column in (("", f"date_created{gmt}"), ("modified_", f"date_modified{gmt}")):
             for limit in ("after", "before"):
                 if moment := query.get(name + limit):
-                    if query.get("dates_are_gmt") != "true" or not re.fullmatch(r"[-0-9]{10}T[:0-9]{8}", moment):
+                    if not re.fullmatch(r"[-0-9]{10}T[:0-9]{8}", moment):
                         raise Refusal(400, "rest_invalid_param")
                     rows = [
                         row for row in rows if (row[column] > moment if limit == "after" else row[column] < moment)
                     ]
-        for row in rows:
-            moment = datetime.fromisoformat(row["date_modified_gmt"]).replace(tzinfo=UTC)
-            row["date_modified"] = moment.astimezone(shop.zone or UTC).strftime("%Y-%m-%dT%H:%M:%S")
         modified = "date_modified" if shop.zone else "date_modified_gmt"
         columns = {"id": "id", "modified": modified, "date": "date_created_gmt"}
         column = columns[query.get("orderby", "date")]

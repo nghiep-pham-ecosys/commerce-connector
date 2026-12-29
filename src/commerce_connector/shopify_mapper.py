@@ -7,6 +7,7 @@ InventoryLevel in the same place)
 """
 
 import re
+from datetime import datetime
 from decimal import Decimal
 
 from commerce_connector import mapping, statuses
@@ -19,6 +20,19 @@ GLOBAL_ID = re.compile(r"gid://shopify/([A-Za-z]{1,64})/([0-9]{1,20})", re.ASCII
 
 def to_model(resource: Resource, record: Record) -> State:
     return {Resource.ORDER: order, Resource.PRODUCT: product, Resource.STOCK: stock}[resource](record)
+
+
+KINDS = {Resource.ORDER: "Order", Resource.PRODUCT: "Product", Resource.STOCK: "InventoryItem"}
+
+
+def id_of(resource: Resource, record: Record) -> str:
+    """Only the id, for an object whose other fields cannot be used."""
+    return _id(Fields(record.fields, resource), KINDS[resource])
+
+
+def time_of(fields: dict, name: str) -> datetime:
+    """One time of an object in a list. The comparison needs it to cut a list that is too long."""
+    return Fields(fields, "listed").time(name)
 
 
 def order(record: Record) -> Order:
