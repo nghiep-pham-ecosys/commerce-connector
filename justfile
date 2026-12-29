@@ -31,6 +31,10 @@ worker:
 dead-events *arguments:
     uv run --locked python -m commerce_connector.dead_events {{ arguments }}
 
+# Compare the shops with the copy and repair it: `just reconcile --help`. It needs the variables of the worker.
+reconcile *arguments:
+    uv run --locked python -m commerce_connector.reconcile {{ arguments }}
+
 # Connect a shop or authorise it again: `just connect --help`. Secrets are asked for, never arguments.
 connect *arguments:
     uv run --locked python -m commerce_connector.connect {{ arguments }}
