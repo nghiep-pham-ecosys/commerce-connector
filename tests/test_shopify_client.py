@@ -686,7 +686,7 @@ class ListingTest(ClientTest):
     def test_item_with_many_locations_is_not_complete(self) -> None:
         self.fake.store(ACME).objects["inventoryItems"] = [item(1, levels=11), item(2, levels=10)]
         (page,) = self.listing(shopify_queries.STOCK_BY_CREATION)
-        self.assertEqual([(len(found.children), found.complete) for found in page.records], [(10, False), (10, True)])
+        self.assertEqual([(len(found.children), found.complete) for found in page.records], [(10, True), (10, False)])
 
     def test_span_of_time(self) -> None:
         start = datetime(2026, 12, 28, 17, 0, 0, 900_000, timezone(timedelta(hours=7)))

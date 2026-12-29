@@ -34,6 +34,9 @@ TENANT_TABLES = (
     "rate_reservation",
     "query_cost",
     "request_pace",
+    "sync_cursor",
+    "reconciliation_run",
+    "reconciliation_finding",
 )
 
 
@@ -219,12 +222,44 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             (tenant_id, shop_id),
         )[0][0]
 
+    def add_cursor(self, tenant_id: UUID, shop_id: UUID, resource: str = "order") -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            "insert into sync_cursor (tenant_id, shop_id, resource) values (%s, %s, %s) returning id",
+            (tenant_id, shop_id, resource),
+        )[0][0]
+
+    def add_run(
+        self, tenant_id: UUID, shop_id: UUID, started: float = 0, ended: float | None = None, error: str | None = None
+    ) -> UUID:
+        """`started` and `ended` in minutes before now."""
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into reconciliation_run (tenant_id, shop_id, kind, started_at, finished_at, error_class)
+            values (%s, %s, 'changes', now() - make_interval(secs => %s), now() - make_interval(secs => %s), %s)
+            returning id
+            """,
+            (tenant_id, shop_id, started * 60, None if ended is None else ended * 60, error),
+        )[0][0]
+
+    def add_finding(self, tenant_id: UUID, run_id: UUID) -> UUID:
+        return self.as_tenant(
+            tenant_id,
+            """
+            insert into reconciliation_finding (tenant_id, run_id, resource, source_id, difference_class, action)
+            values (%s, %s, 'order', 'O1', 'missing_here', 'added') returning id
+            """,
+            (tenant_id, run_id),
+        )[0][0]
+
     def add_everything(self, name: str) -> dict[str, UUID]:
         """One tenant with one row in every table. Returns the ids by table name."""
         tenant = self.add_tenant(name)
         shop = self.add_shop(tenant, name)
         product = self.add_product(tenant, shop)
         order = self.add_order(tenant, shop)
+        run = self.add_run(tenant, shop)
         return {
             "tenant": tenant,
             "shop": shop,
@@ -239,6 +274,9 @@ class MigratedDatabaseTest(ScratchDatabaseTest):
             "rate_reservation": self.add_reservation(tenant, shop),
             "query_cost": self.add_query_cost(tenant, shop),
             "request_pace": self.add_pace(tenant, shop),
+            "sync_cursor": self.add_cursor(tenant, shop),
+            "reconciliation_run": run,
+            "reconciliation_finding": self.add_finding(tenant, run),
         }
 
 

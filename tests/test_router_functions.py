@@ -18,6 +18,7 @@ CALLS = {
     "list_all_shops": "select * from list_all_shops()",
     "claim_event": "select * from claim_event(interval '1 minute', 3)",
     "take_unlogged_dead": "select * from take_unlogged_dead()",
+    "shops_due": "select * from shops_due('changes', interval '15 minutes', interval '5 minutes')",
 }
 
 
@@ -41,6 +42,7 @@ class RouterRightsTest(MigratedDatabaseTest):
                 "list_all_shops": (shop, ["uuid"]),
                 "claim_event": (["event_id", *shop, "claim_token"], ["uuid"]),
                 "take_unlogged_dead": (["event_id", *shop], ["uuid"]),
+                "shops_due": (shop, ["uuid"]),
             },
         )
 
@@ -267,3 +269,64 @@ class ClaimEventTest(MigratedDatabaseTest):
             with self.subTest(lease=lease, attempts=attempts):
                 with self.assertRaises(errors.InvalidParameterValue):
                     self.app.execute("select * from claim_event(%s::interval, %s::integer)", (lease, attempts))
+
+
+class ShopsDueTest(MigratedDatabaseTest):
+    EVERY, RETRY = timedelta(minutes=15), timedelta(minutes=5)
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.acme, self.example = self.add_tenant("acme"), self.add_tenant("example-co")
+        self.first = self.add_shop(self.acme, "acme")
+        self.second = self.add_shop(self.example, "example-co")
+
+    def due(self, kind: str = "changes") -> list[UUID]:
+        rows = self.app.execute("select * from shops_due(%s, %s, %s)", (kind, self.EVERY, self.RETRY)).fetchall()
+        tenants = {self.first: self.acme, self.second: self.example}
+        self.assertEqual([tenant for tenant, _ in rows], [tenants[shop] for _, shop in rows])
+        return [shop for _, shop in rows]
+
+    def test_shops_of_every_tenant_the_one_that_waits_longest_first(self) -> None:
+        self.add_run(self.acme, self.first, 30, 29)
+        self.assertEqual(self.due(), [self.second, self.first])
+        self.add_run(self.example, self.second, 40, 39)
+        self.assertEqual(self.due(), [self.second, self.first])
+
+    def test_shop_is_due_when_its_last_complete_run_is_old_enough(self) -> None:
+        self.add_run(self.example, self.second, 1, 0)
+        self.add_run(self.acme, self.first, 14, 13)
+        self.assertEqual(self.due(), [])
+        self.assertEqual(self.due("full"), [self.first, self.second])  # each kind counts for itself
+        self.as_tenant(self.acme, "update reconciliation_run set started_at = now() - interval '16 minutes'")
+        self.assertEqual(self.due(), [self.first])
+
+    def test_failed_run_waits_and_does_not_count_as_complete(self) -> None:
+        self.add_run(self.example, self.second, 1, 0)
+        self.add_run(self.acme, self.first, 60, 59)
+        self.add_run(self.acme, self.first, 8, 4, "temporary")
+        self.assertEqual(self.due(), [])
+        self.as_tenant(self.acme, "update reconciliation_run set finished_at = now() - interval '6 minutes'")
+        self.assertEqual(self.due(), [self.first])
+
+    def test_run_without_an_end_delays_nothing(self) -> None:
+        self.add_run(self.example, self.second, 1, 0)
+        self.add_run(self.acme, self.first, 60, 59)
+        self.add_run(self.acme, self.first, 1)
+        self.assertEqual(self.due(), [self.first])
+
+    def test_shop_that_is_not_active_is_not_due(self) -> None:
+        for status in ("paused", "authorize_again"):
+            self.as_tenant(self.acme, "update shop set status = %s", (status,))
+            self.assertEqual(self.due(), [self.second])
+
+    def test_wrong_arguments_are_refused(self) -> None:
+        for arguments in (
+            ("other", self.EVERY, self.RETRY),
+            (None, self.EVERY, self.RETRY),
+            ("full", None, self.RETRY),
+            ("full", timedelta(0), self.RETRY),
+            ("full", self.EVERY, None),
+            ("full", self.EVERY, timedelta(seconds=-1)),
+        ):
+            with self.subTest(arguments=arguments), self.assertRaises(errors.InvalidParameterValue):
+                self.app.execute("select * from shops_due(%s, %s, %s)", arguments)

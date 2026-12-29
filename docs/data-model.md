@@ -1,13 +1,14 @@
 # Common data model
 
-Status: **partly built**. The eight tables of [#2]
+Status: **built**. The eight tables of [#2]
 ([migration](../src/commerce_connector/migrations/0001_tenant_tables.sql)) and `shop_credential`
 ([migration](../src/commerce_connector/migrations/0003_shop_credential.sql), kinds for tokens in
 [0005](../src/commerce_connector/migrations/0005_shop_tokens.sql)) exist. The worker ([#4]) and the token provider
 ([#5]) write them. The three tables of the cost budget
 ([migration](../src/commerce_connector/migrations/0006_rate_budget.sql)) belong to the Shopify client ([#6]), and
 `request_pace` ([module](../src/commerce_connector/request_pace.py)) to the WooCommerce client ([#16]). The mappers of
-both platforms exist ([#7]). The other tables are planned. Platform links were checked on 2026-12-28.
+both platforms exist ([#7]). The comparison ([#8]) writes the last three tables
+([migration](../src/commerce_connector/migrations/0009_reconciliation.sql)). Platform links were checked on 2026-12-28.
 
 ## Tables
 
@@ -156,7 +157,7 @@ erDiagram
         uuid id PK
         uuid tenant_id FK
         uuid shop_id FK
-        text resource
+        text resource "order or product"
         timestamptz newest_source_time
         timestamptz loaded_back_to "progress of the first load"
         timestamptz completed_at
@@ -198,9 +199,12 @@ erDiagram
         uuid shop_id FK
         text kind "changes or full"
         timestamptz started_at
-        timestamptz finished_at
+        timestamptz finished_at "null: on its way, or it crashed"
+        text error_class "null and finished: complete"
         int compared
+        int loaded "by the first load"
         int repaired
+        int marked_gone "rows, also variants and levels"
         int remaining
         int not_visible
     }
@@ -212,6 +216,7 @@ erDiagram
         text source_id
         text difference_class
         text action
+        bool event_seen "null: does not apply"
     }
 ```
 
@@ -234,7 +239,8 @@ The table for orders is called `shop_order`, because `order` is a reserved word 
   See [ADR 0001](adr/0001-stack-and-tenancy.md#3-tenancy-one-schema-tenant_id-row-level-security).
 - **Source.** Shop data keeps the id and the time of the platform. The source id is unique within a tenant and a shop
   (for a line: within its order). It is text, because Shopify and WooCommerce use different forms. A line takes its
-  source time from its order. If a platform gives no time for a row, the time of its parent is used.
+  source time from its order. If a platform gives no time for a row, the time of its parent is used. A WooCommerce draft
+  that another program stored without a date has no time at all. It gets 1970-01-01, so every real time is newer.
 - **Source time and read number.** `source_updated_at` is the platform's time. `read_number` comes from one sequence for
   the whole database and is taken before a read starts. Together they decide which state is newer. `fetched_at` is the
   clock at that moment. It is for people and for the visible window; it decides no order, because a clock can step back
@@ -282,6 +288,27 @@ try), `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unex
 
 `gone_at` is the start of the newest read that found the row gone, not the time of the delete in the shop.
 
+## What a comparison found
+
+`reconciliation_finding` has one row for each difference ([#8]). `action` is `added`, `replaced`, `marked_gone` or
+`none`. `event_seen` says if the intake got an event about this change; null means that the question does not apply.
+
+| `difference_class` | Meaning |
+|---|---|
+| `missing_here`, `stale_here`, `different_at_same_time`, `gone_at_source`, `newer_here`, `time_went_back` | the classes of [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#4-reconciliation-is-the-source-of-correctness). `gone_at_source` with the action `replaced` means that a part is gone, for example a variation |
+| `unreadable` | the platform's data for this object cannot be used, or three runs could not read it; the log names the reason |
+| `not_repaired` | a temporary error or an overlap; the run is not complete and the next one tries again |
+| `readable_again` | earlier runs could not read this object, and now nothing is wrong with it |
+| `safety_stop` | too many rows look gone (variants and levels count too), so none was marked |
+| `list_not_whole` | the shop counts objects that it does not show |
+| `webhook_missing`, `webhook_not_active` | `source_id` is the topic |
+| `webhooks_silent` | changes come without any event |
+| `webhooks_not_checked` | the list of webhooks could not be read |
+
+Orders that are not visible are only counted, in `reconciliation_run.not_visible`. A finished run without an
+`error_class` is complete, also if `remaining` is not zero. `error_class` has the values of an event, for example
+`temporary`, `throttled`, `access` or `overlapping_read`. `database` means that a database error ended two runs in a row.
+
 ## How the platforms map
 
 | Common | Shopify | WooCommerce |
@@ -289,7 +316,7 @@ try), `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unex
 | shop address | shop domain | address of the site |
 | shop key | shop domain | long random key made by the connector |
 | product and variant | product with its variants | variable product with its variations; a simple product becomes one product with one variant |
-| stock | one level per inventory item and location | one quantity, stored under the location `default` |
+| stock | one level per inventory item and location | one quantity, stored under the location `default`; none for a product in the trash |
 | order status | payment and fulfilment status, combined; the source value is for example `PAID/UNFULFILLED` | one status |
 | removed resource | delete topic, then an empty read | delete topic, then status `trash`, or a 404 that [a second answer confirms](adr/0004-woocommerce-client.md#1-does-not-exist-needs-two-answers) |
 

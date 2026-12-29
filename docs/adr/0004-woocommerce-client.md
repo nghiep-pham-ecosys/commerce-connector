@@ -79,17 +79,24 @@ the end, in front of the reader. Only rows that go away can hide another one, be
 A list ends in every case: after more than 10 pages of a changing or wrong list it is a permanent error, and a list that
 hands out 25,000 objects is an error too, never a whole list.
 
-**For the comparison ([#8](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/8)):**
+**For the comparison ([ADR 0002](0002-webhook-intake-and-reconciliation.md#4-reconciliation-is-the-source-of-correctness)):**
 
 - The newest source time is on the last page. The cursor is the newest time of the whole run.
 - **A missing id proves nothing, also in a whole list.** Every id that is missing must be confirmed with a read by id.
   An order with a status that `any` leaves out is not in the list, but the read finds it.
-- **Products have no list by creation time.** WordPress stores no creation time in GMT for a draft or pending product
-  that was never published ([`date_floating`](https://github.com/WordPress/WordPress/blob/7.0/wp-includes/post.php)), and
-  a filter by time leaves it out without a word. So the first load of products is one whole list by id, not slices of
-  time. It ends with an error at 25,000 products; there is no way to split it yet.
+- **The list of products by creation is cut by the local time.** WordPress stores no creation time in GMT for a draft or
+  pending product that was never published
+  ([`date_floating`](https://github.com/WordPress/WordPress/blob/7.0/wp-includes/post.php)). So with a filter
+  by GMT, every span with a start leaves it out without a word, and the span without a start holds all of them. The
+  local time is always stored, and without `dates_are_gmt` the filter [uses it](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3/class-wc-rest-crud-controller.php).
+  So a list above 25,000 products can be split without a gap. Only the digits of a limit count there, not its zone. This
+  was read in the source, not tried on a running shop.
+- Each page says how long the whole list is (`total`), so a list that is too long is split before it is read.
 - A draft that another program stored without a date and that was never saved again has no time of its last change
   either. The change read does not see it; the full list does.
+
+**Webhooks.** `webhooks()` reads the [list of webhooks](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version1/class-wc-rest-webhooks-v1-controller.php):
+status, topic and address. The address holds the key of the shop, so it is a masked secret in memory and is in no log.
 
 ### 4. One pace for each shop
 
@@ -132,7 +139,7 @@ up in logs. If a server drops the `Authorization` header, the shop stops with `a
   `exclude_from_search` (for example `checkout-draft`) and every status that no active plugin registers
   ([source](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/src/Internal/DataStores/Orders/OrdersTableQuery.php)).
   Such an order is found by its id. But if the shop also cannot load it, both answers say that it does not exist, and
-  after a delete event it is marked as gone. The API has no list that is free of this filter.
+  after a delete event or in the full comparison it is marked as gone. The API has no list that is free of this filter.
 - **Products with very many variations on a slow shop can never be read.** The worker gives a read 30 s, and a request
   starts only in the first 23 s. If a request takes 1.5 s, that is about 15 requests: two or three for the product, its
   parent and the currency, and 12 pages of variations, so about 1,100 variations. At 0.5 s it is about 45 requests and
@@ -155,5 +162,8 @@ up in logs. If a server drops the `Authorization` header, the shop stops with `a
 
 ## Revisit when
 
+- shops older than release 10.3 no longer matter: since then
+  [`/variations`](https://github.com/woocommerce/woocommerce/tree/11.4.1/plugins/woocommerce/includes/rest-api/Controllers/Version3)
+  lists the variations of all products, so the full comparison would not have to read each variable product by id;
 - a real shop answers in another way ([#9](https://github.com/nghiep-pham-ecosys/commerce-connector/issues/9));
 - the comparison of a large shop takes all turns from the worker of the same shop.

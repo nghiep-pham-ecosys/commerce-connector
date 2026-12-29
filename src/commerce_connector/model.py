@@ -6,6 +6,8 @@ Call `store` inside `db.tenant_transaction`. Two rules decide, for every table:
     product; if another product holds it, the later read wins.
   * A row that is gone only comes back through a read that started later. An empty read has no source
     time, so the source time of a slow older read must not bring the row back.
+
+Only the comparison may go against the first rule, for one read at a time (`Read.time_went_back`).
 """
 
 from dataclasses import dataclass, replace
@@ -32,6 +34,7 @@ IS_NEWER = """
     (excluded.source_updated_at, excluded.read_number) > (stored.source_updated_at, stored.read_number)
     and (stored.gone_at is null or excluded.read_number > stored.read_number)
 """
+IS_LATER_READ = "excluded.read_number > stored.read_number"
 
 
 class OverlapError(Exception):
@@ -49,11 +52,19 @@ class Read:
     resource: Resource | None  # None: the topic of the event is unknown, so nothing is read
     source_id: str
     source_location_id: str | None  # stock only: the location that the event named
-    after_delete: bool  # the event said that the resource was deleted
+    after_delete: bool  # the event said that the resource was deleted, or the full comparison found it missing
     read_number: int  # from read_number_seq, taken and committed before the read started; decides the order
     fetched_at: datetime  # the clock at that moment, for people and for the visible window; it can step back
     variation_id: str | None = None  # the event named this variation; source_id is then its parent product
     variation_gone: bool = False  # a delete event and an empty read prove that the variation does not exist
+    # Two reads after the stored one showed an older source time, for example because the shop was restored. Then only
+    # the number of the read decides (ADR 0002, section 4).
+    time_went_back: bool = False
+
+    @property
+    def wins(self) -> str:
+        """The condition of the upserts: is our state the newer one?"""
+        return IS_LATER_READ if self.time_went_back else IS_NEWER
 
 
 def store(
@@ -139,7 +150,7 @@ def _store_order(conn: psycopg.Connection, read: Read, order: Order, gone_at: da
             read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = excluded.gone_at,
             total_original = excluded.total_original, total_current = excluded.total_current,
             total_refunded = excluded.total_refunded
-        where {IS_NEWER}
+        where {read.wins}
         returning id
         """,
         (
@@ -211,7 +222,7 @@ def _store_product(conn: psycopg.Connection, read: Read, product: Product, gone_
         set title = excluded.title, status = excluded.status, source_status = excluded.source_status,
             source_updated_at = excluded.source_updated_at, read_number = excluded.read_number,
             fetched_at = excluded.fetched_at, gone_at = excluded.gone_at
-        where {IS_NEWER}
+        where {read.wins}
         returning id
         """,
         (
@@ -345,7 +356,7 @@ def _store_stock(conn: psycopg.Connection, read: Read, stock: Stock, others_read
             on conflict (tenant_id, shop_id, source_item_id, source_location_id) do update
             set available = excluded.available, source_updated_at = excluded.source_updated_at,
                 read_number = excluded.read_number, fetched_at = excluded.fetched_at, gone_at = null
-            where {IS_NEWER}
+            where {read.wins}
             """,
             (
                 *item,

@@ -134,6 +134,10 @@ class TemporaryError(ReadError):
     kind = "temporary"
 
 
+class NotLoadedError(TemporaryError):
+    """The platform answers, and it counts this resource, but it cannot show it. So the platform is not away."""
+
+
 class SetupError(TemporaryError):
     """Our own settings or code are at fault, for example the client secret of the app.
 
