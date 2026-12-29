@@ -16,6 +16,7 @@ from commerce_connector import db, woocommerce_client
 from commerce_connector.platform_http import Answer
 from commerce_connector.reader import (
     AccessError,
+    NotLoadedError,
     PermanentError,
     ReadError,
     ReadRequest,
@@ -335,11 +336,11 @@ class NotFoundTest(ClientTest):
         self.store.unloadable = {1001, 501}
         for resource, number in ((ORDER, 1001), (PRODUCT, 501), (STOCK, 501)):
             with self.subTest(resource=resource):
-                self.fails(TemporaryError, lambda r=resource, n=number: self.read(r, n), "its list does not agree")
+                self.fails(NotLoadedError, lambda r=resource, n=number: self.read(r, n), "its list does not agree")
 
     def test_object_that_comes_back_between_the_two_questions(self) -> None:
         self.woo.then = [lambda: self.store.orders.append(order(999))]
-        self.fails(TemporaryError, lambda: self.read(number=999), "its list does not agree")
+        self.fails(NotLoadedError, lambda: self.read(number=999), "its list does not agree")
 
     def test_answers_that_prove_nothing(self) -> None:
         missing = "woocommerce_rest_shop_order_invalid_id"
@@ -380,8 +381,8 @@ class NotFoundTest(ClientTest):
             "no total": (as_json(200, []), TemporaryError),
             "strange total": (as_json(200, [], X_WP_Total="none"), TemporaryError),
             "object": (as_json(200, {}, X_WP_Total="0"), TemporaryError),
-            "total says one": (as_json(200, [], X_WP_Total="1"), TemporaryError),
-            "a row, total says none": (as_json(200, [{"id": 999}], X_WP_Total="0"), TemporaryError),
+            "total says one": (as_json(200, [], X_WP_Total="1"), NotLoadedError),
+            "a row, total says none": (as_json(200, [{"id": 999}], X_WP_Total="0"), NotLoadedError),
             "status": (503, TemporaryError),
             "no answer": ("lost", TemporaryError),
             "throttle": (429, ThrottledError),
