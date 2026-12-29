@@ -866,7 +866,7 @@ class ListingTest(ClientTest):
                     with self.subTest(query=query.name, fault=name, bad_page=bad_page):
                         self.woo.faults = [None] * (bad_page - 1) + [fault]
                         found, problems, hidden = self.collect(self.listing(query))
-                        self.assertEqual((found, len(problems), hidden), (whole, 1, False))
+                        self.assertEqual((found, len(problems), hidden), (whole, 1, False), problems)
 
     def test_several_errors_on_one_page(self) -> None:
         self.woo.faults = [None, 503, 429, "lost", (200, HTML, {})]
