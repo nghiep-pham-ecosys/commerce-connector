@@ -183,11 +183,13 @@ All tests are in [`test_woocommerce_client.py`](../tests/test_woocommerce_client
 | F32 | The platform removes or disables a webhook | Only the slow path is left and nobody notices | The webhook list where the API shows it, and the "webhooks silent" signal | [#8] | [tested](../tests/test_reconcile.py) (`WebhookCheckTest`) |
 | F43 | Two runs for one shop start at once | Double work and wrong counts | One advisory lock per shop; the second run does not start, and a run that lost its lock cannot write | [#8] | [tested](../tests/test_reconcile.py) (`LockTest`) |
 | F44 | The source times go back, for example after a restore | Every repair is refused and the difference stays | Class "time went back": a second read confirms it, then the row is replaced and reported | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
-| F45 | The shop address is wrong or leads to a restored site | Every row looks gone | Safety stop: too many missing rows are reported, not marked | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
+| F45 | The shop address is wrong or leads to a restored site | Every row looks gone | Safety stop: too many missing rows are reported, not marked; variants and levels count too | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`, `SafetyOfPartsTest`) |
 | F46 | The first load stops half way | It starts again from zero | Progress is saved after each slice of time | [#8] | [tested](../tests/test_reconcile.py) (`FirstLoadTest`) |
 | F82 | A shop has more objects than one list can show | The list ends early, or the run never ends | The list is split by time | [#8] | [tested](../tests/test_reconcile.py) (`LongListTest`) |
 | F83 | An object is deleted while a repair writes it | It comes back as live | After the write, the run looks for a later delete event and reads again | [#8] | [tested](../tests/test_reconcile.py) (`DeleteEventTest`) |
-| F84 | One object cannot be read | The whole run fails each time | It is reported as `unreadable`, and the run goes on | [#8] | [tested](../tests/test_reconcile.py) (`CursorTest`) |
+| F84 | One object cannot be read | The whole run fails each time | It is reported as `unreadable`, and the run goes on; a temporary error counts only while the shop answers for other objects, and only after three runs | [#8] | [tested](../tests/test_reconcile.py) (`CursorTest`, `UnreadableTest`) |
+| F85 | More change reads are due than one process can do | No full comparison ever starts | A full comparison that is an hour late goes first, then a change read | [#8] | [tested](../tests/test_reconcile.py) (`JobTest`) |
+| F86 | A deleted object comes back from a backup, with an older source time | The copy keeps it as gone | "Time went back" covers rows that are gone too | [#8] | [tested](../tests/test_reconcile.py) (`FullTest`) |
 | F33 | The fake server behaves unlike a real shop | Tests pass and the real run fails | A final run against real development stores; differences are written down | [#9] | planned |
 
 ### Issue #8, "Done when"
@@ -236,7 +238,8 @@ All in [test_reconcile.py](../tests/test_reconcile.py), except the last one.
   product stays live until the full comparison of the day.
 - **An order that is deleted after it left the visible window** stays in the copy as it was. The platform does not say
   that it is gone.
-- **Many real deletes at once** (more than 10 rows and 10%) wait for a person, who starts `--accept-gone`.
+- **Many real deletes at once** (more than 10 rows and 10%) wait for a person, who starts `--accept-gone`. A few deletes
+  in each of many change reads do not trigger the stop, because each run counts for itself. The worker has no such stop.
 - **Webhooks that go to a wrong host.** The check of the WooCommerce webhooks compares the path only. "Webhooks silent"
   shows it after three change reads with changes. Lost stock events of Shopify are not part of that signal.
 - **A wrong value at the source** is copied as it is. The connector compares; it does not judge the shop's data.

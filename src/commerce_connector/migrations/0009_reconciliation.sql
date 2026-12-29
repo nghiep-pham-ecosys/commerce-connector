@@ -41,7 +41,7 @@ create table reconciliation_run (
     compared    integer not null default 0 check (compared >= 0),    -- objects that the shop showed
     loaded      integer not null default 0 check (loaded >= 0),      -- stored by the first load
     repaired    integer not null default 0 check (repaired >= 0),    -- differences that are gone now
-    marked_gone integer not null default 0 check (marked_gone >= 0), -- the part of them that was marked as gone
+    marked_gone integer not null default 0 check (marked_gone >= 0), -- rows marked as gone, variants and levels too
     remaining   integer not null default 0 check (remaining >= 0),   -- differences that are still there
     not_visible integer not null default 0 check (not_visible >= 0), -- orders that the platform no longer shows
 
@@ -78,6 +78,8 @@ create table reconciliation_finding (
 );
 
 create index reconciliation_finding_run on reconciliation_finding (tenant_id, run_id);
+-- The history of one object: did earlier runs fail to read it?
+create index reconciliation_finding_source on reconciliation_finding (tenant_id, source_id);
 
 alter table reconciliation_finding enable row level security;
 alter table reconciliation_finding force row level security;
@@ -87,6 +89,7 @@ create policy tenant_isolation on reconciliation_finding
 grant select, insert, update on reconciliation_finding to connector_app;
 
 
+-- These two are built while the table is locked for writes, so the intake waits (README, "Quick start").
 -- For two questions about one shop: did an event come for this object, and did any event come since a moment?
 create index raw_event_source on raw_event (tenant_id, shop_id, source_id);
 create index raw_event_received on raw_event (tenant_id, shop_id, received_at);

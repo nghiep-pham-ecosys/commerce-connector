@@ -157,29 +157,37 @@ def classify(row: Row, stored: Stored | None, read_number: int) -> str | None:
 
 
 def _differences(row: Row, stored: Stored | None) -> set[str]:
-    if stored is None or not stored.live:
-        # An item without any level looks the same on both sides: there is no live row.
+    if stored is None:
+        # An item without any level looks the same on both sides: there is no row.
         return {MISSING_HERE} if row.resource is not Resource.STOCK or row.children else set()
     found = set()
     if row.resource is not Resource.STOCK:
-        found |= _pair(row.source_updated_at, row.values, stored.source_updated_at, stored.values)
+        found |= _pair(row.source_updated_at, row.values, stored)
+    for source_id, child in (row.children or {}).items():
+        known = stored.children.get(source_id)
+        found |= {MISSING_HERE} if known is None else _pair(child.source_updated_at, child.values, known)
     if row.children is not None:
-        for source_id, child in row.children.items():
-            known = stored.children.get(source_id)
-            if known is None or not known.live:
-                found.add(MISSING_HERE)
-            else:
-                found |= _pair(child.source_updated_at, child.values, known.source_updated_at, known.values)
-        unseen = (child for source_id, child in stored.children.items() if source_id not in row.children)
-        if row.whole and any(child.live for child in unseen):
+        if losing(row, stored):
             found.add(GONE_AT_SOURCE)
     return found
 
 
-def _pair(theirs: datetime, values: tuple, ours: datetime, stored: tuple) -> set[str]:
-    if theirs != ours:
-        return {STALE_HERE if theirs > ours else WENT_BACK}
-    return set() if values == stored else {DIFFERENT}
+def _pair(theirs: datetime, values: tuple, ours: "Stored | StoredChild") -> set[str]:
+    if theirs < ours.source_updated_at:
+        # Also if our row is gone. It keeps its last time, and an older one would not bring it back.
+        return {WENT_BACK}
+    if not ours.live:
+        return {MISSING_HERE}
+    if theirs > ours.source_updated_at:
+        return {STALE_HERE}
+    return set() if values == ours.values else {DIFFERENT}
+
+
+def losing(row: Row, stored: Stored | None) -> int:
+    """How many live parts (variants, levels) would a write of this state mark as gone?"""
+    if stored is None or row.children is None or not row.whole:
+        return 0
+    return sum(child.live for source_id, child in stored.children.items() if source_id not in row.children)
 
 
 def is_gone(state: State | None) -> bool:

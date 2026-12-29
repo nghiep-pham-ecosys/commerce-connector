@@ -16,7 +16,7 @@ from commerce_connector import db, lists, reconcile, shopify_client, woocommerce
 from commerce_connector.reader import Resource, TemporaryError
 from commerce_connector.readers import MappedReader, PlatformReaders
 from commerce_connector.reconcile import CHANGES, FULL, RUN_LOCK, Job, Settings
-from commerce_connector.shopify_client import ShopifyClient
+from commerce_connector.shopify_client import Record, ShopifyClient
 from commerce_connector.shopify_mapper import to_model as shopify_to_model
 from commerce_connector.worker import Settings as WorkerSettings
 from commerce_connector.worker import Worker
@@ -74,6 +74,24 @@ class ReconcileTest(ClientTest):
     @property
     def woo_key(self) -> str:
         return self.as_tenant(self.acme, "select shop_key from shop where id = %s", (self.shop,))[0][0]
+
+    def read_without_http(self) -> None:
+        """For tests of long Shopify lists: hundreds of reads by id over TLS take most of the time, and they are tested
+        in the other tests. The lists still go over TLS."""
+
+        def read(request, _timeout) -> Record | None:
+            root, parts = {"order": ("orders", "lineItems"), "stock": ("inventoryItems", "inventoryLevels")}[
+                request.resource
+            ]
+            for node in self.shopify.objects[root]:
+                if node["id"].endswith(f"/{request.source_id}"):
+                    return Record(node, tuple(node[parts]))
+            return None
+
+        client = self.job.sources["shopify"].client
+        patch = mock.patch.object(client, "read", side_effect=read)
+        patch.start()
+        self.addCleanup(patch.stop)
 
     # --- actions ---
 
@@ -256,11 +274,15 @@ class FullTest(ReconcileTest):
     def setUp(self) -> None:
         super().setUp()
         self.store.orders = [order(number, seconds=number) for number in range(1, 21)]
+        self.complete()
+
+    def load_shopify(self) -> None:
+        """Only for the tests that need it, because it takes time."""
         self.shopify.objects["orders"] = [shopify_order(number) for number in range(1, 21)]
-        for shop in (self.shop, self.other):
-            self.complete(CHANGES, shop)
+        self.complete(shop=self.other)
 
     def test_deleted_orders_without_an_event(self) -> None:
+        self.load_shopify()
         del self.store.orders[3], self.shopify.objects["orders"][3]
         self.store.orders[0]["status"] = "trash"
         for shop, gone in ((self.shop, {1, 4}), (self.other, {4})):
@@ -287,7 +309,14 @@ class FullTest(ReconcileTest):
 
     def test_missing_id_whose_read_fails_stays(self) -> None:
         del self.store.orders[3]
-        with mock.patch.object(self.readers.readers["woocommerce"], "read", side_effect=TemporaryError):
+        real = self.client.read
+
+        def read(request, timeout):
+            if request.source_id == "4":
+                raise TemporaryError
+            return real(request, timeout)
+
+        with mock.patch.object(self.client, "read", side_effect=read):
             self.assertEqual(self.run_job(FULL), "temporary")
         self.assertIn(4, self.live())
         self.assertEqual(self.findings(), [("order", "4", "not_repaired", "none")])
@@ -317,6 +346,7 @@ class FullTest(ReconcileTest):
         self.assertEqual(self.findings(), [("order", "5", "stale_here", "replaced")])
 
     def test_source_times_that_went_back(self) -> None:
+        self.load_shopify()
         self.store.orders[4] |= {"date_modified_gmt": when(9000), "total": 77}
         self.shopify.objects["orders"][4] |= {"updatedAt": shopify_when(90), "totalPriceSet": money("77.00")}
         for shop in (self.shop, self.other):
@@ -373,6 +403,47 @@ class FullTest(ReconcileTest):
         self.assertEqual(self.findings(), [("order", "5", "newer_here", "none")])
         self.assertEqual(self.differences(), [])
 
+    def test_row_that_was_gone_comes_back_with_an_older_time(self) -> None:
+        """The shop restored a backup after a delete. The copy keeps the later time of the row that is gone."""
+        self.store.orders[4] |= {"date_modified_gmt": when(9000), "total": 77}
+        self.complete()
+        self.store.orders.pop(4)
+        self.complete(FULL)
+        self.assertNotIn(5, self.live())
+        self.store.orders.append(order(5, seconds=5))
+        self.complete(FULL)
+        self.assertEqual(self.findings(), [("order", "5", "time_went_back", "added")])
+        self.assertEqual(self.differences(), [])
+        self.assertEqual(self.complete(FULL), {"compared": 22})
+
+    def test_level_that_was_gone_comes_back_with_an_older_time(self) -> None:
+        one = item(701)
+        self.shopify.objects["inventoryItems"] = [one, item(702)]
+        self.complete(shop=self.other)
+        for level in one["inventoryLevels"]:
+            level["updatedAt"] = shopify_when(9)
+        self.complete(FULL, self.other)
+        for levels in (one["inventoryLevels"][:1], []):  # one level is gone, then the whole item
+            one["inventoryLevels"] = levels
+            self.complete(FULL, self.other)
+            one["inventoryLevels"] = item(701)["inventoryLevels"]
+            self.complete(FULL, self.other)
+            self.assertEqual({row[1:3] for row in self.findings()}, {("701", "time_went_back")})
+            query = "select count(*) from inventory_level where source_item_id = '701' and gone_at is null"
+            self.assertEqual(self.as_tenant(self.acme, query), [(2,)])
+            self.complete(FULL, self.other)
+            self.assertEqual(self.findings(), [])
+            for level in one["inventoryLevels"]:
+                level["updatedAt"] = shopify_when(9)
+            self.complete(FULL, self.other)
+
+    def test_write_that_loses_is_no_success(self) -> None:
+        """`older` can hide a difference, so the row is loaded again."""
+        self.store.orders[4]["total"] = 77
+        with mock.patch.object(reconcile.model, "store", return_value="older"):
+            self.assertEqual(self.run_job(FULL), "overlapping_read")
+        self.assertEqual(self.findings(), [("order", "5", "not_repaired", "none")])
+
     # --- the safety stop ---
 
     def test_too_many_rows_that_look_gone(self) -> None:
@@ -407,6 +478,7 @@ class FullTest(ReconcileTest):
 
     def test_orders_outside_the_window_are_not_visible(self) -> None:
         """Shopify shows no order that is older than the window. That says nothing about the order."""
+        self.load_shopify()
         now = datetime.now(UTC)
 
         def created(days: float) -> str:
@@ -484,7 +556,7 @@ class StockAndProductTest(ReconcileTest):
         self.complete()
         self.assertEqual((self.live("product"), self.live("variant")), ({501, 502}, {501, 502}))
         del self.store.products[0]
-        self.assertEqual(self.complete(FULL)["marked_gone"], 2)
+        self.assertEqual(self.complete(FULL)["marked_gone"], 3)  # the product, its variant and its stock
         self.assertEqual((self.live("product"), self.live("variant")), ({502}, {502}))
         self.assertEqual(self.levels(), {(502, "default"): 7})
         self.assertEqual(
@@ -540,6 +612,196 @@ class StockAndProductTest(ReconcileTest):
         )
         levels = self.levels(self.other)
         self.assertEqual((levels[701, "0"], levels[702, "10"], len(levels)), (1, 2, 14))
+
+
+class SafetyOfPartsTest(ReconcileTest):
+    """The parts of an object that the list still shows: levels of an item, variants of a product."""
+
+    def live_count(self, table: str) -> int:
+        query = f"select count(*) from {table} where shop_id = %s and gone_at is null"
+        return self.as_tenant(self.acme, query, (self.other,))[0][0]
+
+    def test_levels_that_come_back_empty_are_not_marked(self) -> None:
+        items = self.shopify.objects["inventoryItems"] = [item(number) for number in range(701, 713)]
+        self.complete(shop=self.other)
+        self.complete(FULL, self.other)
+        self.assertEqual(self.live_count("inventory_level"), 24)
+        levels = [one["inventoryLevels"] for one in items]
+        for one in items:
+            one["inventoryLevels"] = []
+        counts = self.complete(FULL, self.other)
+        self.assertEqual(self.live_count("inventory_level"), 24)
+        self.assertEqual(self.findings(), [("stock", None, "safety_stop", "none")])
+        self.assertEqual((counts["remaining"], counts.get("marked_gone", 0)), (12, 0))
+        # Ten rows are allowed. Items that are missing and items that lost their levels count together.
+        for one, kept in zip(items[5:], levels[5:], strict=True):
+            one["inventoryLevels"] = kept
+        gone = items.pop(0)
+        self.assertEqual(self.complete(FULL, self.other)["marked_gone"], 10)
+        self.assertEqual(self.live_count("inventory_level"), 14)
+        self.assertEqual(
+            {row[1:] for row in self.findings()} & {("701", "gone_at_source", "marked_gone")},
+            {(gone["id"].rpartition("/")[2], "gone_at_source", "marked_gone")},
+        )
+        for one in items:
+            one["inventoryLevels"] = []
+        self.assertEqual(self.complete(FULL, self.other, accept_gone=True)["marked_gone"], 14)
+        self.assertEqual(self.live_count("inventory_level"), 0)
+
+    def test_missing_items_and_lost_levels_count_together(self) -> None:
+        items = self.shopify.objects["inventoryItems"] = [item(number) for number in range(701, 713)]
+        self.complete(shop=self.other)
+        self.complete(FULL, self.other)
+        for one in items[:5]:
+            one["inventoryLevels"].pop()
+        del items[-3:]
+        self.complete(FULL, self.other)
+        self.assertEqual(self.findings(), [("stock", None, "safety_stop", "none")])
+        self.assertEqual(self.live_count("inventory_level"), 24)
+
+    def test_variations_that_are_missing_are_not_marked(self) -> None:
+        """Also in a change read. The product keeps its old time here, so that the full comparison finds it again."""
+        products = self.shopify.objects["products"] = [shopify_product(number) for number in range(501, 513)]
+        self.complete(shop=self.other)
+        self.assertEqual((self.live_count("product"), self.live_count("variant")), (12, 24))
+        for one in products:
+            one["updatedAt"] = shopify_when(5)
+            one["variants"].pop()
+        for kind in (CHANGES, FULL):
+            with self.subTest(kind=kind):
+                self.assertEqual(self.complete(kind, self.other)["remaining"], 12)
+                self.assertEqual(self.findings(), [("product", None, "safety_stop", "none")])
+                self.assertEqual(self.live_count("variant"), 24)
+        self.assertEqual(self.complete(FULL, self.other, accept_gone=True)["marked_gone"], 12)
+        self.assertEqual((self.live_count("product"), self.live_count("variant")), (12, 12))
+
+
+class UnreadableTest(ReconcileTest):
+    """Reads by id that always end with a temporary error, while the shop answers everything else."""
+
+    def broken(self, *numbers: int, error: type = TemporaryError):
+        real = self.client.read
+
+        def read(request, timeout):
+            if not numbers or int(request.source_id) in numbers:
+                raise error("MARKER")
+            return real(request, timeout)
+
+        return mock.patch.object(self.client, "read", side_effect=read)
+
+    def test_one_object_does_not_block_the_first_load(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 6)]
+        self.store.webhooks = []
+        with self.broken(3):
+            self.assertEqual(self.run_job(), "temporary")
+            self.assertEqual((self.live(), self.live("product")), ({1, 2, 4, 5}, {501}))
+            self.assertIn(("webhook", "order.created", "webhook_missing", "none"), self.findings())
+            self.assertIn(("order", "3", "not_repaired", "none"), self.findings())
+            self.assertEqual(self.cursor("completed_at"), (None,))
+            self.assertEqual(self.run_job(), "temporary")
+            self.assertIsNone(self.run_job())  # the third run gives up on it
+            self.assertIn(("order", "3", "unreadable", "none"), self.findings())
+            self.assertIsNotNone(self.cursor("completed_at")[0])
+            self.assertEqual(self.complete(FULL)["remaining"], 1)
+            self.assertIn(("order", "3", "unreadable", "none"), self.findings())
+            self.assertNotIn("MARKER", self.log.getvalue())
+        self.complete(FULL)
+        self.assertEqual(self.findings(), [("order", "3", "missing_here", "added")])
+        self.assertEqual(self.live(), {1, 2, 3, 4, 5})
+        # It works again, so a new error counts from the start.
+        self.store.orders[2] |= {"date_modified_gmt": when(50), "total": 1}
+        with self.broken(3):
+            self.assertEqual(self.run_job(), "temporary")
+
+    def test_one_object_does_not_hold_the_cursor_for_ever(self) -> None:
+        self.complete()
+        before = self.cursor()
+        self.store.orders += [order(1002, seconds=6000), order(1003, seconds=6001)]
+        with self.broken(1002):
+            for _ in range(2):
+                self.assertEqual(self.run_job(), "temporary")
+                self.assertEqual(self.cursor(), before)
+            self.complete()
+        self.assertGreater(self.cursor(), before)
+
+    def test_many_objects_in_a_row_do_not_block_the_shop(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 11)]
+        with self.broken(1, 2, 3, 4, 5, 6, 7):
+            for expected in ("temporary", "temporary", None):
+                self.assertEqual(self.run_job(), expected)
+        self.assertEqual((self.live(), self.live("product")), ({8, 9, 10}, {501}))
+
+    def test_shop_that_is_away_makes_no_object_unreadable(self) -> None:
+        """The lists still come, and every read by id fails."""
+        self.store.orders = [order(number, seconds=number) for number in range(1, 4)]
+        with self.broken():
+            for _ in range(4):
+                self.assertEqual(self.run_job(), "temporary")
+                self.assertNotIn("unreadable", {row[2] for row in self.findings()})
+        self.complete()
+        self.assertEqual(self.live(), {1, 2, 3})
+        self.store.orders += [order(4, seconds=60)]
+        with self.broken():
+            for _ in range(4):
+                self.assertEqual(self.run_job(), "temporary")
+                self.assertEqual(self.findings(), [])
+        self.complete()
+        self.assertEqual(self.live(), {1, 2, 3, 4})
+
+    def test_first_load_ends_after_ten_failures_in_a_row(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 31)]
+        with self.broken(*range(1, 31)) as read:
+            for _ in range(4):
+                read.reset_mock()
+                self.assertEqual(self.run_job(), "temporary")
+                asked = {call.args[0].source_id for call in read.call_args_list} - {"501"}
+                self.assertEqual((len(asked), self.findings()), (10, []))
+        self.assertEqual(self.live("product"), {501})
+
+    def test_orders_that_nobody_can_read_are_no_fault_of_the_orders(self) -> None:
+        """Products still work, for example because a plugin breaks the orders only."""
+        self.store.orders = [order(number, seconds=number) for number in range(1, 4)]
+        self.complete()
+        self.store.orders += [order(4, seconds=60)]
+        self.store.products.append(product(502, 60))
+        with self.broken(1, 2, 3, 4):
+            for _ in range(4):
+                self.assertEqual(self.run_job(), "temporary")
+                self.assertNotIn("unreadable", {row[2] for row in self.findings()})
+        self.assertEqual(self.live("product"), {501, 502})
+        self.complete()
+        self.assertEqual(self.live(), {1, 2, 3, 4})
+
+    def test_only_order_of_a_shop_does_not_block_it(self) -> None:
+        """No other order can show that orders work, so this is decided at the end of the third run."""
+        with self.broken(1001):
+            for expected in ("temporary", "temporary", "temporary", None):
+                self.assertEqual(self.run_job(), expected)
+            self.complete(FULL)
+
+    def test_orders_that_the_shop_cannot_load_do_not_stop_the_other_groups(self) -> None:
+        self.store.orders = [order(number, seconds=number) for number in range(1, 21)]
+        self.complete()
+        self.store.products[0]["stock_quantity"] = 1
+        self.store.unloadable = {1, 2, 3, 4, 5, 6}
+        self.assertEqual(self.run_job(FULL), "temporary")
+        self.assertEqual(self.as_tenant(self.acme, "select available from inventory_level"), [(1,)])
+        self.assertEqual(self.run_job(FULL), "temporary")
+        self.assertEqual(self.complete(FULL)["remaining"], 6)  # known by now, so the run is complete
+        self.assertEqual(self.complete(FULL)["remaining"], 6)
+        self.assertEqual(len(self.live()), 20)
+
+    def test_list_that_fails_does_not_block_the_next_one(self) -> None:
+        real = self.client.listing
+
+        def listing(tenant, shop, query, *more, **named):
+            if query.path == "orders":
+                raise TemporaryError
+            return real(tenant, shop, query, *more, **named)
+
+        with mock.patch.object(self.client, "listing", side_effect=listing):
+            self.assertEqual(self.run_job(), "temporary")
+        self.assertEqual((self.live(), self.live("product")), (set(), {501}))
 
 
 class WebhookCheckTest(ReconcileTest):
@@ -663,6 +925,7 @@ class CursorTest(ReconcileTest):
         orders = self.shopify.objects["orders"] = [
             shopify_order(number, minutes=number / 40) for number in range(1, 211)
         ]
+        self.read_without_http()
         self.complete(shop=self.other)
         before = self.cursor(shop=self.other)
         pages = []
@@ -704,7 +967,9 @@ class CursorTest(ReconcileTest):
         self.store.orders += [order(number, seconds=60) for number in range(1, 50)]
         with mock.patch.object(self.readers.readers["woocommerce"], "read", side_effect=TemporaryError) as read:
             self.assertEqual(self.run_job(), "temporary")
-        self.assertEqual(read.call_count, self.job.settings.bad_reads * self.job.settings.tries)
+        # One new order, and the one that is stored. After that nobody asks for the other 48.
+        self.assertEqual(read.call_count, 2 * self.job.settings.tries)
+        self.assertEqual(self.findings(), [])
 
     def test_object_that_cannot_be_read_is_reported_and_stops_nothing(self) -> None:
         self.complete()
@@ -844,7 +1109,7 @@ class FirstLoadTest(ReconcileTest):
 class LongListTest(ReconcileTest):
     """The limits of the clients are small here, so that a few objects are too many for one list."""
 
-    def small(self, objects: int = 40):
+    def small(self, objects: int = 25):
         one = mock.patch.object(woocommerce_client, "MAX_OBJECTS", objects)
         other = mock.patch.object(shopify_client, "MAX_OBJECTS", objects)
         for patch in (one, other):
@@ -854,7 +1119,7 @@ class LongListTest(ReconcileTest):
     def test_woocommerce_products_above_the_limit_with_drafts(self) -> None:
         zero = "0000-00-00T00:00:00"
         self.store.products = []
-        for number in range(1, 151):
+        for number in range(1, 91):
             created = (datetime(2026, 1, 1) + timedelta(days=number * number / 100)).strftime("%Y-%m-%dT%H:%M:%S")
             row = product(number) | {"date_created_gmt": created, "date_modified_gmt": created}
             if number % 3 == 0:  # more drafts than one list may have
@@ -862,7 +1127,7 @@ class LongListTest(ReconcileTest):
             self.store.products.append(row)
         self.small()
         self.complete()
-        self.assertEqual(self.live("product"), set(range(1, 151)))
+        self.assertEqual(self.live("product"), set(range(1, 91)))
         self.store.products[70]["stock_quantity"] = 1
         del self.store.products[9]
         counts = self.complete(FULL)
@@ -879,7 +1144,7 @@ class LongListTest(ReconcileTest):
 
     def test_woocommerce_changes_above_the_limit(self) -> None:
         self.complete()
-        self.store.orders += [order(number, seconds=number * 60) for number in range(1, 151)]
+        self.store.orders += [order(number, seconds=number * 60) for number in range(1, 91)]
         self.small()
         self.complete()
         self.assertEqual(self.differences(), [])
@@ -887,11 +1152,12 @@ class LongListTest(ReconcileTest):
     def test_shopify_lists_above_the_limit(self) -> None:
         self.shopify.objects = {
             "orders": [shopify_order(n, minutes=n / 2) | {"createdAt": shopify_when(n / 2)} for n in range(1, 251)],
-            "products": [shopify_product(501)],
+            "products": [],
             # Ids and creation times do not have the same order here, and this list has no sort key.
             "inventoryItems": [item(n, 1) | {"createdAt": shopify_when(n * 7 % 151)} for n in range(1, 151)],
         }
         self.small(130)
+        self.read_without_http()
         self.complete(shop=self.other)
         self.assertEqual(self.live(shop=self.other), set(range(1, 251)))
         self.complete(FULL, self.other)
@@ -1138,12 +1404,14 @@ class JobTest(ReconcileTest):
     def test_every_due_shop_once_and_the_change_reads_first(self) -> None:
         self.job.run(once=True)
         kinds = self.kinds()
-        self.assertEqual([kind for _, kind in kinds], [CHANGES, CHANGES, FULL, FULL])
+        # A full comparison that is due goes first, but never two of them in a row.
+        self.assertEqual([kind for _, kind in kinds], [CHANGES, FULL, CHANGES, FULL])
         self.assertEqual({shop for shop, _ in kinds}, {self.shop, self.other})
         self.job.run(once=True)
         self.assertEqual(len(self.kinds()), 4)  # nobody is due
 
     def test_change_read_that_gets_due_does_not_wait_for_all_full_ones(self) -> None:
+        """Both full comparisons are late. After the first one, the change read has its turn."""
         self.job.run(once=True)
         self.as_tenant(self.acme, "update reconciliation_run set started_at = started_at - interval '2 days'")
         self.assertTrue(self.job.step())
@@ -1156,7 +1424,37 @@ class JobTest(ReconcileTest):
             (self.shop,),
         )
         self.assertTrue(self.job.step())
+        self.assertTrue(self.job.step())
+        self.assertEqual(self.kinds()[-2][1], FULL)
         self.assertEqual(self.kinds()[-1], (self.shop, CHANGES))
+
+    def test_overdue_full_comparison_does_not_starve(self) -> None:
+        """More change reads are due than one process can do."""
+        job = self.new_job(changes_every=0.000001)
+        for _ in range(6):
+            self.assertTrue(job.step())
+        kinds = [kind for _, kind in self.kinds()]
+        self.assertEqual(sorted(kinds), [CHANGES] * 4 + [FULL] * 2)
+        self.assertNotIn((FULL, FULL), list(zip(kinds, kinds[1:], strict=False)))
+        # Not overdue yet: the change reads go first.
+        self.as_tenant(
+            self.acme,
+            "update reconciliation_run set started_at = now() - interval '24 hours 30 minutes' where kind = 'full'",
+        )
+        for _ in range(4):
+            self.assertTrue(job.step())
+        self.assertEqual({kind for _, kind in self.kinds()[-4:]}, {CHANGES})
+
+    def test_database_error_that_comes_again_waits_like_any_other(self) -> None:
+        due = "select shop_id from shops_due('changes', '15 minutes', '5 minutes')"
+        self.add_run(self.acme, self.shop, 60, 59)
+        with mock.patch.object(reconcile.Run, "_check", side_effect=psycopg.errors.QueryCanceled("MARKER")):
+            for expected in (True, False):
+                with self.assertRaises(psycopg.errors.QueryCanceled):
+                    self.job.compare(self.acme, self.shop, CHANGES)
+                self.assertEqual((self.shop,) in self.app.execute(due).fetchall(), expected)
+        errors = self.as_tenant(self.acme, "select error_class from reconciliation_run order by started_at")
+        self.assertEqual(errors, [(None,), (None,), ("database",)])
 
     def test_platform_without_settings_is_skipped_with_one_warning(self) -> None:
         del self.job.sources["shopify"]

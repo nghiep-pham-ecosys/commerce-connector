@@ -204,7 +204,7 @@ erDiagram
         int compared
         int loaded "by the first load"
         int repaired
-        int marked_gone "part of repaired"
+        int marked_gone "rows, also variants and levels"
         int remaining
         int not_visible
     }
@@ -296,9 +296,9 @@ try), `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unex
 | `difference_class` | Meaning |
 |---|---|
 | `missing_here`, `stale_here`, `different_at_same_time`, `gone_at_source`, `newer_here`, `time_went_back` | the classes of [ADR 0002](adr/0002-webhook-intake-and-reconciliation.md#4-reconciliation-is-the-source-of-correctness). `gone_at_source` with the action `replaced` means that a part is gone, for example a variation |
-| `unreadable` | the platform's data for this object cannot be used; the log names the field |
+| `unreadable` | the platform's data for this object cannot be used, or three runs could not read it; the log names the reason |
 | `not_repaired` | a temporary error or an overlap; the run is not complete and the next one tries again |
-| `safety_stop` | too many rows look gone, so none was marked |
+| `safety_stop` | too many rows look gone (variants and levels count too), so none was marked |
 | `list_not_whole` | the shop counts objects that it does not show |
 | `webhook_missing`, `webhook_not_active` | `source_id` is the topic |
 | `webhooks_silent` | changes come without any event |
@@ -306,7 +306,7 @@ try), `stale_read`, `partial_read`, `overlapping_read`, `shop_not_active`, `unex
 
 Orders that are not visible are only counted, in `reconciliation_run.not_visible`. A finished run without an
 `error_class` is complete, also if `remaining` is not zero. `error_class` has the values of an event, for example
-`temporary`, `throttled`, `access` or `overlapping_read`.
+`temporary`, `throttled`, `access` or `overlapping_read`. `database` means that a database error ended two runs in a row.
 
 ## How the platforms map
 

@@ -318,7 +318,8 @@ The numbers are starting values, not measured results. They are settings.
   It is saved only when the run is complete. An empty first page keeps the old cursor. WooCommerce lists come oldest
   first, so there it is the newest source time of the whole run.
   It never goes back. A source time more than 1 hour ahead of our clock does not count, because after it the change read
-  would see nothing for years. If an object could not be repaired because of a temporary error, the cursor stays too.
+  would see nothing for years. If an object could not be repaired because of a temporary error, the cursor stays too,
+  but only for a few runs ("An object that cannot be read").
 - **The first load has no cursor.** It reads slices of creation times, newest first: 7 days, then each slice as long as
   all before it together. It saves its progress after each complete slice, and after a crash it goes on from there. The
   cursor is the newest source time on the first page that shows an object. If every slice so far was empty, the load
@@ -345,7 +346,8 @@ The numbers are starting values, not measured results. They are settings.
     ([ADR 0004](0004-woocommerce-client.md#3-lists-oldest-first-with-an-overlap-that-proves-itself)).
   - If 25,000 objects share the same second, the run ends with the error `permanent`.
 - **After an error.** The run waits after `throttled` and after a temporary error, then asks for the same page again,
-  with a new read number. Waits for one request may take 10 minutes together. After 5 temporary errors in a row it ends.
+  with a new read number. Waits for one request may take 10 minutes together. After 5 temporary errors in a row the
+  list ends, and the run goes on with the next one: orders must not hold up products, stock and the webhook check.
 - **Stock is always compared in full.** WooCommerce has
   [no stock topic in its list](https://developer.woocommerce.com/docs/apis/rest-api/v3/webhooks/) and writes stock with
   a [direct database update](https://github.com/woocommerce/woocommerce/blob/11.4.1/plugins/woocommerce/includes/data-stores/class-wc-product-data-store-cpt.php)
@@ -361,7 +363,7 @@ Each difference gets one class:
 | gone at source | inside the visible window, absent from the full list, and a read by id confirms it (empty or `trash`) | mark as gone |
 | not visible | outside the window that the platform lets us read | keep it and count it separately |
 | newer here | our source time is newer, and our `read_number` is higher than the number of the page read | no action |
-| time went back | our source time is newer, but our `read_number` is lower than the number of the page read, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
+| time went back | our source time is newer (also if our row is marked as gone), but our `read_number` is lower than the number of the page read, and a read by id confirms it; for example, the shop was restored from a backup | replace the row against the usual order, and report it |
 
 A row is compared with the copy first, and only a difference leads to a read by id and a write. So a second run directly
 after the first changes nothing, unless the shop changed. A repair uses the same mapper and the same "newer state only"
@@ -390,10 +392,33 @@ they can leave it during a run.
 
 **Safety stop.** A wrong or restored shop address can make every row look gone. If one full comparison would mark more
 than 10 rows and more than 10% of a resource as gone, it marks none, reports it and waits for a person. Both numbers
-are starting values. The person can start one full comparison with `--accept-gone`.
+are starting values. The person can start one full comparison with `--accept-gone`. It lifts the stop for all resources
+of the shop in that run.
+
+Parts count too, because an object can stay in the list and lose all of them: the variants of a product, and the levels
+of a stock item. A state that would mark a live part as gone is held back until the end of its list. Then all lost parts
+are counted against the live parts of the shop, together with those of the objects that are missing. If it is too much,
+none of these states is written. The row keeps its old source time, so the next full comparison finds it again. In a
+change read the same check covers what that list would remove.
+
+**An object that cannot be read.** A read by id can end with a temporary error each time, for example because a plugin
+breaks one order. Alone it would hold the first load and the cursor for ever. So after the third run that could not read
+it, it is reported as `unreadable`. The slice and the cursor then move on, and the run counts as complete. Every full
+comparison tries it again and reports it until it works. A repair starts the count anew, and so do 7 days without a
+failure.
+
+A shop that is away must not make its objects unreadable. So after a failed read the run asks for two stored objects of
+the same kind. If one of them is answered, the failure counts for the object. If none is, the list ends and nothing
+counts. The answer "this id does not exist" that the list contradicts comes from a shop that works, so it needs no such
+question. If nothing of this kind is stored yet, the next successful read decides, and ten failures in a row end the
+list. One case stays: a shop with fewer than ten orders, none of them ever read, while other reads work. After three runs
+these orders are `unreadable`, and the full comparison adds them when they work again.
 
 **The schedule.** The function `shops_due` lists the shops whose last complete run is old enough. A run that failed is
-tried again after 5 minutes (full: 1 hour), a run without an end at once. Change reads go before full comparisons.
+tried again after 5 minutes (full: 1 hour), a run without an end at once. If a database error ends two runs in a row, the
+second one gets the end `database` and waits like any other failure. Change reads go before full comparisons. But with
+more change reads than one process can do, a full comparison would never start. So one that is more than 1 hour late goes
+first, and after it a change read has its turn.
 
 ### 5. Platform clients
 

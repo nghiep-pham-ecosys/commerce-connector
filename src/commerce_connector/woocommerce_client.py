@@ -37,6 +37,7 @@ from uuid import UUID
 
 from commerce_connector.platform_http import Answer, NoAnswer, PlatformHttp
 from commerce_connector.reader import (
+    NotLoadedError,
     PermanentError,
     ReadRequest,
     Resource,
@@ -382,7 +383,7 @@ class _Reading:
         query = {"include": number, "status": "any", "per_page": 1, "_fields": "id"}
         rows, answer = self._ask(path, query, lambda rows: len(rows) if isinstance(rows, list) else None)
         if rows != 0 or _total(answer) != 0:
-            raise TemporaryError("the shop says that an id does not exist, but its list does not agree")
+            raise NotLoadedError("the shop says that an id does not exist, but its list does not agree")
 
     def page(self, path: str, fields: Fields, pages: "_Pages", **more: object) -> tuple[list[dict], int]:
         """The rows at the place of `pages`, and how many the whole list has. Does not move the place."""

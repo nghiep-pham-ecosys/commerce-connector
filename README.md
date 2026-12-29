@@ -128,6 +128,9 @@ just ci           # all tests, workflow lint and secret scan, the same as CI
 just db-down      # stop Postgres; the data stays in its volume
 ```
 
+Migration `0009` builds two indexes on the table of events. Nobody can write to that table meanwhile, so run it in a
+quiet moment if the table is large.
+
 The tests create their own databases and drop them. Without Postgres they fail; they are never skipped.
 
 | Variable | Default | Meaning |
@@ -214,7 +217,10 @@ just reconcile --shop <shop-id> --report                 # the last runs and wha
 - A stopped or killed run is done again. SIGTERM or Ctrl-C ends it at the next request to the shop.
 - **Safety stop.** If more than 10 rows and more than 10% of them look gone, none is marked, and the log and the report
   say `safety_stop`. Check that the address of the shop is right and that nobody restored an old copy. If the objects
-  were really deleted, run `just reconcile --shop <shop-id> --kind full --accept-gone` once.
+  were really deleted, run `just reconcile --shop <shop-id> --kind full --accept-gone` once. That lifts the stop for
+  **all** resources of the shop in this run: orders, products with their variants, and stock.
+- An object that three runs could not read is reported as `unreadable`, and the job goes on without it. Each full
+  comparison tries it again.
 - It reports webhooks that are missing or not active, and changes that come without any event. It repairs neither.
 - What the classes mean: [data model](docs/data-model.md#what-a-comparison-found).
 
