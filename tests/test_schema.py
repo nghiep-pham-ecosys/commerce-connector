@@ -203,6 +203,7 @@ class RoleTest(MigratedDatabaseTest):
 
     def test_rights_of_the_router(self) -> None:
         expected = {"shop": {"SELECT", "UPDATE last_claimed_at"}, "raw_event": {"SELECT", "UPDATE"}}
+        expected["reconciliation_run"] = {"SELECT"}
         self.assertEqual(self.rights(db.ROUTER_ROLE), expected)
 
     def test_role_attributes(self) -> None:
@@ -241,7 +242,8 @@ class RoleTest(MigratedDatabaseTest):
         by_owner = {role: {name for owner, name in rows if owner == role} for role, _ in rows}
         self.assertEqual(set(by_owner), {db.OWNER_ROLE, db.ROUTER_ROLE})
         self.assertEqual(
-            by_owner[db.ROUTER_ROLE], {"find_shop", "claim_event", "list_all_shops", "take_unlogged_dead"}
+            by_owner[db.ROUTER_ROLE],
+            {"find_shop", "claim_event", "list_all_shops", "take_unlogged_dead", "shops_due"},
         )
 
     def test_application_cannot_create_objects(self) -> None:
